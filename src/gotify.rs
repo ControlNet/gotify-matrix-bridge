@@ -4,6 +4,7 @@ use log::{info, warn};
 use serde::Deserialize;
 use tokio::time::{sleep, Duration};
 use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::{Bytes, Message};
 
 use crate::config::Config;
 use crate::health::HealthReporter;
@@ -84,9 +85,11 @@ where
     });
 
     let stream_url = format!("{}/stream?token={}", cfg.gotify_url.trim_end_matches('/'), cfg.gotify_token);
+    // The API token is a credential: only ever log the URL with it masked.
+    let display_url = redact_token(&stream_url, &cfg.gotify_token);
     let mut backoff = 2u64;
     loop {
-        info!("Connecting to Gotify at {}", stream_url);
+        info!("Connecting to Gotify at {}", display_url);
         match connect_async(&stream_url).await {
             Ok((ws_stream, _)) => {
                 backoff = 2;
@@ -107,7 +110,7 @@ where
                                 warn!("No Gotify activity for 60s; reconnecting");
                                 break;
                             }
-                            if let Err(err) = write.send(tokio_tungstenite::tungstenite::Message::Ping(Vec::new())).await {
+                            if let Err(err) = write.send(Message::Ping(Bytes::new())).await {
                                 warn!("Websocket ping error: {}", err);
                                 break;
                             }
@@ -115,7 +118,6 @@ where
                         msg = read.next() => {
                             match msg {
                                 Some(Ok(ws_msg)) => {
-                                    use tokio_tungstenite::tungstenite::Message;
                                     match ws_msg {
                                         Message::Text(txt) => {
                                             // Any message from the server implies the connection is alive.
@@ -161,7 +163,10 @@ where
                 health.set_gotify_connected(false);
             }
             Err(err) => {
-                warn!("Failed to connect to Gotify: {}", err);
+                warn!(
+                    "Failed to connect to Gotify: {}",
+                    redact_token(&err.to_string(), &cfg.gotify_token)
+                );
                 health.set_gotify_connected(false);
             }
         }
@@ -171,9 +176,40 @@ where
     }
 }
 
+/// Replace every occurrence of `token` in `text` with a fixed marker.
+fn redact_token(text: &str, token: &str) -> String {
+    if token.is_empty() {
+        return text.to_owned();
+    }
+    text.replace(token, "<redacted>")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TOKEN: &str = "AbC.secret-Token_123";
+
+    #[test]
+    fn redact_token_masks_stream_url() {
+        let url = format!("wss://gotify.example.com/stream?token={TOKEN}");
+        let redacted = redact_token(&url, TOKEN);
+        assert!(!redacted.contains(TOKEN));
+        assert_eq!(redacted, "wss://gotify.example.com/stream?token=<redacted>");
+    }
+
+    #[test]
+    fn redact_token_masks_every_occurrence_in_errors() {
+        let error = format!("URL error: wss://h/stream?token={TOKEN} (retrying {TOKEN})");
+        let redacted = redact_token(&error, TOKEN);
+        assert!(!redacted.contains(TOKEN));
+        assert_eq!(redacted.matches("<redacted>").count(), 2);
+    }
+
+    #[test]
+    fn redact_token_leaves_text_alone_for_empty_token() {
+        assert_eq!(redact_token("wss://h/stream?token=", ""), "wss://h/stream?token=");
+    }
 
     #[test]
     fn from_value_parses_enveloped_message() {

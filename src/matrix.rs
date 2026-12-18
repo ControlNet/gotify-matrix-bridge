@@ -1,15 +1,15 @@
 use anyhow::Context;
 use log::{debug, info};
 use matrix_sdk::{
+    authentication::matrix::MatrixSession,
     config::{RequestConfig, SyncSettings},
-    matrix_auth::MatrixSession,
     ruma::{
         api::client::filter::FilterDefinition,
         events::room::message::RoomMessageEventContent,
-        events::AnyMessageLikeEventContent,
         OwnedDeviceId, OwnedRoomAliasId, OwnedRoomId, OwnedUserId,
     },
-    Client, SessionMeta, RoomState,
+    store::RoomLoadSettings,
+    Client, RoomState, SessionMeta, SessionTokens,
 };
 use pulldown_cmark::{html, Parser};
 use std::fs;
@@ -30,7 +30,7 @@ impl MatrixBridge {
         let client = Client::builder()
             .homeserver_url(&cfg.matrix_homeserver)
             .sqlite_store(&cfg.store_path, None)
-            .request_config(RequestConfig::new().retry_timeout(std::time::Duration::from_secs(10)))
+            .request_config(RequestConfig::new().max_retry_time(std::time::Duration::from_secs(10)))
             .build()
             .await
             .context("build matrix client")?;
@@ -39,9 +39,13 @@ impl MatrixBridge {
         let device_id: OwnedDeviceId = cfg.device_id.clone().into();
         let session = MatrixSession {
             meta: SessionMeta { user_id: user_id.clone(), device_id },
-            tokens: matrix_sdk::matrix_auth::MatrixSessionTokens { access_token: cfg.matrix_token.clone(), refresh_token: None },
+            tokens: SessionTokens { access_token: cfg.matrix_token.clone(), refresh_token: None },
         };
-        client.restore_session(session).await.context("restore session")?;
+        client
+            .matrix_auth()
+            .restore_session(session, RoomLoadSettings::default())
+            .await
+            .context("restore session")?;
 
         Ok(Self { client, alias_cache: std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())) })
     }
@@ -104,8 +108,7 @@ impl MatrixBridge {
 
         let html = markdown_to_html(text);
         let content = RoomMessageEventContent::text_html(text, html);
-        let any = AnyMessageLikeEventContent::RoomMessage(content);
-        room.send(any).await?;
+        room.send(content).await?;
         debug!("Sent message to {}", room_ref);
         Ok(())
     }

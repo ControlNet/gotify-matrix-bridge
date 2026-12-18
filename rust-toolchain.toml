@@ -1,0 +1,5 @@
+[toolchain]
+# Pinned so a new stable release cannot change CI or release builds; bump on purpose.
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

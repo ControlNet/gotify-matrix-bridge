@@ -1,3 +1,6 @@
+// matrix-sdk's async state machines exceed the default limit of 128.
+#![recursion_limit = "256"]
+
 mod config;
 mod gotify;
 mod health;
@@ -33,6 +36,11 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Make aws-lc-rs the process-wide rustls provider so the Gotify WebSocket
+    // client (which builds its ClientConfig from the default) offers the
+    // post-quantum X25519MLKEM768 group first. Err only means one is already set.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
     let cli = Cli::from_args();
     if cli.healthcheck {
         if let Err(err) = health::healthcheck(&cli.config) {
