@@ -25,3 +25,10 @@ config.yaml
 **/*.rs.bk
 messageTamplate.md
 /data
+
+# Private project manager record
+.omo/project/
+
+# Runtime health status
+health.json
+health.json.tmp

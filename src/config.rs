@@ -89,10 +89,10 @@ pub enum ConfigError {
 }
 
 fn to_ws_scheme(url: &str) -> String {
-    if url.starts_with("https://") {
-        format!("wss://{}", &url[8..])
-    } else if url.starts_with("http://") {
-        format!("ws://{}", &url[7..])
+    if let Some(rest) = url.strip_prefix("https://") {
+        format!("wss://{}", rest)
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        format!("ws://{}", rest)
     } else if url.starts_with("ws://") || url.starts_with("wss://") {
         url.to_string()
     } else {
