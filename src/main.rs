@@ -1,5 +1,6 @@
 mod config;
 mod gotify;
+mod health;
 mod matrix;
 mod router;
 mod template;
@@ -24,11 +25,22 @@ struct Cli {
     /// Override log level (info, debug, warn, error)
     #[structopt(long = "log-level")]
     log_level: Option<String>,
+
+    /// Run healthcheck and exit (0 = healthy, 1 = unhealthy)
+    #[structopt(long = "healthcheck")]
+    healthcheck: bool,
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::from_args();
+    if cli.healthcheck {
+        if let Err(err) = health::healthcheck(&cli.config) {
+            eprintln!("Healthcheck failed: {err:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let created = ensure_default_files(&cli.config)?;
     if created {
         info!(
@@ -43,6 +55,10 @@ async fn main() -> anyhow::Result<()> {
     init_logging(&cfg, cli.log_level.as_deref());
 
     info!("Starting gotify-matrix-bridge");
+
+    let health = health::HealthReporter::new(&cli.config);
+    // Refresh health.json periodically so Docker healthchecks can detect hangs/stale state.
+    health.start_background_writer(std::time::Duration::from_secs(5));
 
     let template_engine = TemplateEngine::new(cfg.template_path.clone());
     let router = Router::new(cfg.streams.clone(), cfg.matrix_room.clone());
@@ -60,8 +76,32 @@ async fn main() -> anyhow::Result<()> {
     }
     matrix.prepare_rooms(&room_targets.into_iter().collect::<Vec<_>>()).await;
     print_status(&cfg, &matrix).await?;
+    let joined_rooms = compute_joined_rooms(&cfg, &matrix).await?;
+    health.set_joined_rooms(joined_rooms).await;
+    // Ensure the file exists promptly (don't wait for the first ticker tick).
+    health.write_once().await?;
+
+    // Keep joined_rooms fresh: with encryption enabled the initial sync finishes in the
+    // background, so rooms may only show up as joined some time after startup.
+    {
+        let cfg = cfg.clone();
+        let matrix = matrix.clone();
+        let health = health.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                match compute_joined_rooms(&cfg, &matrix).await {
+                    Ok(rooms) => health.set_joined_rooms(rooms).await,
+                    Err(err) => log::warn!("Failed to refresh joined rooms: {}", err),
+                }
+            }
+        });
+    }
 
     let cfg_clone = cfg.clone();
+    let health_for_gotify = health.clone();
     let handler = move |msg: GotifyMessage| {
         let template_engine = template_engine.clone();
         let router = router.clone();
@@ -85,14 +125,14 @@ async fn main() -> anyhow::Result<()> {
         .boxed()
     };
 
-    gotify::listen(&cfg_clone, handler).await?;
+    gotify::listen(&cfg_clone, handler, health_for_gotify).await?;
     Ok(())
 }
 
 fn init_logging(cfg: &Config, override_level: Option<&str>) {
     let level = override_level
         .and_then(|lvl| lvl.parse::<LevelFilter>().ok())
-        .unwrap_or_else(|| if cfg.debug { LevelFilter::Debug } else { LevelFilter::Info });
+        .unwrap_or(if cfg.debug { LevelFilter::Debug } else { LevelFilter::Info });
 
     env_logger::Builder::from_default_env()
         .filter_level(level)
@@ -223,4 +263,29 @@ async fn print_status(cfg: &Config, matrix: &matrix::MatrixBridge) -> anyhow::Re
     }
     println!("{}", sep);
     Ok(())
+}
+
+async fn compute_joined_rooms(
+    cfg: &Config,
+    matrix: &matrix::MatrixBridge,
+) -> anyhow::Result<Vec<String>> {
+    use std::collections::HashSet;
+
+    let mut rooms: HashSet<String> = HashSet::new();
+    if let Some(r) = &cfg.matrix_room {
+        rooms.insert(r.clone());
+    }
+    for stream in &cfg.streams {
+        for r in &stream.rooms {
+            rooms.insert(r.clone());
+        }
+    }
+
+    let mut joined_rooms = Vec::new();
+    for room in rooms {
+        if matrix.room_joined(&room).await.unwrap_or(false) {
+            joined_rooms.push(room);
+        }
+    }
+    Ok(joined_rooms)
 }

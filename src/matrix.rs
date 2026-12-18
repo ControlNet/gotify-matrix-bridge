@@ -53,8 +53,20 @@ impl MatrixBridge {
             tokio::spawn(async move {
                 let filter = FilterDefinition::default().into();
                 let settings = SyncSettings::default().filter(filter);
-                if let Err(err) = client.sync(settings).await {
-                    log::warn!("Sync loop ended: {}", err);
+                // client.sync() only returns on error; restart it with capped exponential backoff.
+                let mut backoff = 2u64;
+                loop {
+                    let started = std::time::Instant::now();
+                    match client.sync(settings.clone()).await {
+                        Ok(()) => log::warn!("Sync loop ended unexpectedly"),
+                        Err(err) => log::warn!("Sync loop ended: {}", err),
+                    }
+                    if started.elapsed() > std::time::Duration::from_secs(60) {
+                        backoff = 2;
+                    }
+                    log::warn!("Restarting Matrix sync in {}s", backoff);
+                    tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
+                    backoff = (backoff * 2).min(60);
                 }
             });
         } else {

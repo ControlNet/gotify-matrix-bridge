@@ -1,11 +1,15 @@
 use anyhow::Context;
-use futures::{StreamExt};
+use futures::{SinkExt, StreamExt};
 use log::{info, warn};
 use serde::Deserialize;
 use tokio::time::{sleep, Duration};
 use tokio_tungstenite::connect_async;
 
 use crate::config::Config;
+use crate::health::HealthReporter;
+
+/// Messages waiting for Matrix delivery; beyond this, new messages are dropped with a warning.
+const DISPATCH_QUEUE_SIZE: usize = 100;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct GotifyEnvelope {
@@ -66,10 +70,19 @@ impl GotifyMessage {
     }
 }
 
-pub async fn listen<F>(cfg: &Config, mut handler: F) -> anyhow::Result<()>
+pub async fn listen<F>(cfg: &Config, mut handler: F, health: HealthReporter) -> anyhow::Result<()>
 where
     F: FnMut(GotifyMessage) -> futures::future::BoxFuture<'static, ()> + Send + 'static,
 {
+    // Deliver messages on a separate task so slow Matrix sends never block PING/PONG handling.
+    // One worker keeps messages in order; the bounded queue caps memory if Matrix stalls.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<GotifyMessage>(DISPATCH_QUEUE_SIZE);
+    tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            handler(msg).await;
+        }
+    });
+
     let stream_url = format!("{}/stream?token={}", cfg.gotify_url.trim_end_matches('/'), cfg.gotify_token);
     let mut backoff = 2u64;
     loop {
@@ -78,36 +91,125 @@ where
             Ok((ws_stream, _)) => {
                 backoff = 2;
                 info!("Connected to Gotify stream");
-                let (_, mut read) = ws_stream.split();
-                while let Some(msg) = read.next().await {
-                    match msg {
-                        Ok(ws_msg) => {
-                            if ws_msg.is_text() {
-                                let txt = ws_msg.into_text().unwrap_or_default();
-                                match serde_json::from_str::<serde_json::Value>(&txt)
-                                    .map_err(|e| anyhow::anyhow!(e))
-                                    .and_then(GotifyMessage::from_value)
-                                {
-                                    Ok(parsed) => {
-                                        handler(parsed).await;
-                                    }
-                                    Err(err) => warn!("Failed to parse gotify message: {}", err),
-                                }
+                health.set_gotify_connected(true);
+
+                // Keepalive: send PING periodically and consider the connection dead if the server
+                // goes quiet. This lets healthchecks reflect "silent" network drops.
+                let (mut write, mut read) = ws_stream.split();
+                let mut ping = tokio::time::interval(Duration::from_secs(15));
+                ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut last_activity = std::time::Instant::now();
+
+                loop {
+                    tokio::select! {
+                        _ = ping.tick() => {
+                            if last_activity.elapsed() > Duration::from_secs(60) {
+                                warn!("No Gotify activity for 60s; reconnecting");
+                                break;
+                            }
+                            if let Err(err) = write.send(tokio_tungstenite::tungstenite::Message::Ping(Vec::new())).await {
+                                warn!("Websocket ping error: {}", err);
+                                break;
                             }
                         }
-                        Err(err) => {
-                            warn!("Websocket read error: {}", err);
-                            break;
+                        msg = read.next() => {
+                            match msg {
+                                Some(Ok(ws_msg)) => {
+                                    use tokio_tungstenite::tungstenite::Message;
+                                    match ws_msg {
+                                        Message::Text(txt) => {
+                                            // Any message from the server implies the connection is alive.
+                                            last_activity = std::time::Instant::now();
+                                            health.mark_gotify_message();
+                                            match serde_json::from_str::<serde_json::Value>(&txt)
+                                                .map_err(|e| anyhow::anyhow!(e))
+                                                .and_then(GotifyMessage::from_value)
+                                            {
+                                                Ok(parsed) => {
+                                                    if let Err(err) = tx.try_send(parsed) {
+                                                        warn!("Dropping gotify message, delivery queue unavailable: {}", err);
+                                                    }
+                                                }
+                                                Err(err) => warn!("Failed to parse gotify message: {}", err),
+                                            }
+                                        }
+                                        Message::Pong(_) => {
+                                            last_activity = std::time::Instant::now();
+                                            health.mark_gotify_pong();
+                                        }
+                                        Message::Ping(payload) => {
+                                            // Reply to keep the connection healthy with servers/proxies that expect it.
+                                            if let Err(err) = write.send(Message::Pong(payload)).await {
+                                                warn!("Websocket pong error: {}", err);
+                                                break;
+                                            }
+                                        }
+                                        Message::Close(_) => break,
+                                        _ => {}
+                                    }
+                                }
+                                Some(Err(err)) => {
+                                    warn!("Websocket read error: {}", err);
+                                    break;
+                                }
+                                None => break,
+                            }
                         }
                     }
                 }
+
+                health.set_gotify_connected(false);
             }
             Err(err) => {
                 warn!("Failed to connect to Gotify: {}", err);
+                health.set_gotify_connected(false);
             }
         }
         warn!("Disconnected from Gotify, reconnecting in {}s", backoff);
         sleep(Duration::from_secs(backoff)).await;
         backoff = (backoff * 2).min(60);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_value_parses_enveloped_message() {
+        let val = serde_json::json!({
+            "type": "message",
+            "message": {"appid": 3, "id": 42, "title": "T", "message": "body", "priority": 5}
+        });
+        let msg = GotifyMessage::from_value(val.clone()).unwrap();
+        assert_eq!(msg.app_id, 3);
+        assert_eq!(msg.id, 42);
+        assert_eq!(msg.title.as_deref(), Some("T"));
+        assert_eq!(msg.message.as_deref(), Some("body"));
+        assert_eq!(msg.priority, 5);
+        assert_eq!(msg.raw, val);
+    }
+
+    #[test]
+    fn from_value_parses_bare_message() {
+        // Gotify's /stream sends bare messages whose "message" field is a string.
+        let val = serde_json::json!({
+            "appid": 7,
+            "id": 9,
+            "title": "Hello",
+            "message": "world",
+            "extras": {"client::display": {"contentType": "text/markdown"}}
+        });
+        let msg = GotifyMessage::from_value(val).unwrap();
+        assert_eq!(msg.app_id, 7);
+        assert_eq!(msg.id, 9);
+        assert_eq!(msg.message.as_deref(), Some("world"));
+        assert_eq!(msg.priority, 0);
+        assert_eq!(msg.extras["client::display"]["contentType"], "text/markdown");
+    }
+
+    #[test]
+    fn from_value_rejects_invalid_payload() {
+        assert!(GotifyMessage::from_value(serde_json::json!({"foo": 1})).is_err());
     }
 }
