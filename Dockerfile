@@ -1,4 +1,6 @@
-FROM rust:1.84-alpine AS builder
+# Keep this tag in step with rust-toolchain.toml. The toolchain file is not
+# copied in, so rustup does not fetch rustfmt/clippy during the image build.
+FROM rust:1.100.1-alpine AS builder
 
 RUN apk add --no-cache build-base musl-dev
 
@@ -9,7 +11,7 @@ COPY example.config.yaml messageTamplate.default.md ./
 
 RUN cargo build --release
 
-FROM alpine:3.20
+FROM alpine:3.25
 RUN apk add --no-cache ca-certificates tzdata
 
 COPY --from=builder /src/target/release/gotify-matrix-bridge /usr/local/bin/gotify-matrix-bridge
