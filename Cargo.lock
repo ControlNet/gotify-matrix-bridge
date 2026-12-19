@@ -1247,12 +1247,10 @@ name = "gotify-matrix-bridge"
 version = "0.0.2"
 dependencies = [
  "anyhow",
- "async-trait",
  "env_logger",
  "futures",
  "log",
  "matrix-sdk",
- "once_cell",
  "pulldown-cmark",
  "rcgen",
  "rustls",

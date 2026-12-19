@@ -14,6 +14,9 @@ config.yaml
 *.db
 *.db-shm
 *.db-wal
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
 
 # docker/oci layers
 *.tar
@@ -31,4 +34,5 @@ messageTamplate.md
 
 # Runtime health status
 health.json
-health.json.tmp
+*.health.json
+*health.json.*.tmp
