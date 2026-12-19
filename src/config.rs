@@ -100,6 +100,32 @@ fn to_ws_scheme(url: &str) -> String {
     }
 }
 
+/// Room references must be a room ID (`!id:server`) or an alias (`#alias:server`).
+fn validate_room_ref(field: &str, room: &str) -> Result<(), ConfigError> {
+    if (room.starts_with('!') || room.starts_with('#')) && room.len() > 1 {
+        Ok(())
+    } else {
+        Err(ConfigError::Invalid(format!(
+            "{field}: {room:?} must be a room ID (!...) or alias (#...)"
+        )))
+    }
+}
+
+/// Server name for the Matrix user ID: the homeserver URL's host, plus its port if given.
+fn domain_from_homeserver(homeserver_url: &str) -> Result<String, ConfigError> {
+    let invalid = |reason: String| {
+        ConfigError::Invalid(format!(
+            "matrix.homeserverURL {homeserver_url:?} {reason}; set matrix.matrixDomain or fix the URL"
+        ))
+    };
+    let url = url::Url::parse(homeserver_url).map_err(|e| invalid(format!("is not a valid URL ({e})")))?;
+    let host = url.host_str().ok_or_else(|| invalid("has no host".into()))?;
+    Ok(match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    })
+}
+
 impl Config {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let cfg_path = path.as_ref();
@@ -128,28 +154,35 @@ impl Config {
                 "Provide matrix.roomID or at least one stream".into(),
             ));
         }
+        if let Some(room) = &raw.matrix.room_id {
+            validate_room_ref("matrix.roomID", room)?;
+        }
+        for (idx, stream) in raw.streams.iter().enumerate() {
+            if stream.apps.is_empty() {
+                return Err(ConfigError::Invalid(format!("streams[{idx}].apps must not be empty")));
+            }
+            if stream.rooms.is_empty() {
+                return Err(ConfigError::Invalid(format!("streams[{idx}].rooms must not be empty")));
+            }
+            for room in &stream.rooms {
+                validate_room_ref(&format!("streams[{idx}].rooms"), room)?;
+            }
+        }
 
-        let domain = raw
-            .matrix
-            .matrix_domain
-            .clone()
-            .unwrap_or_else(|| raw.matrix.homeserver_url.replace("https://", "").replace("http://", ""));
-
-        let resolved_template_path = if raw.template_path.is_absolute() {
-            raw.template_path.clone()
-        } else {
-            base_dir.join(&raw.template_path)
+        let domain = match raw.matrix.matrix_domain.clone() {
+            Some(domain) => domain,
+            None => domain_from_homeserver(&raw.matrix.homeserver_url)?,
         };
+
+        let resolve = |p: &Path| if p.is_absolute() { p.to_path_buf() } else { base_dir.join(p) };
+        let resolved_template_path = resolve(&raw.template_path);
+        let resolved_store_path = resolve(&raw.matrix.store_path);
 
         let resolved_streams: Vec<StreamSection> = raw
             .streams
             .into_iter()
             .map(|mut s| {
-                if let Some(t) = &s.template_path {
-                    if !t.is_absolute() {
-                        s.template_path = Some(base_dir.join(t));
-                    }
-                }
+                s.template_path = s.template_path.as_deref().map(resolve);
                 s
             })
             .collect();
@@ -164,7 +197,7 @@ impl Config {
             matrix_room: raw.matrix.room_id,
             encrypted: raw.matrix.encrypted,
             device_id: raw.matrix.device_id,
-            store_path: raw.matrix.store_path,
+            store_path: resolved_store_path,
             streams: resolved_streams,
             debug: raw.debug,
             template_path: resolved_template_path,
@@ -173,5 +206,126 @@ impl Config {
 
     pub fn user_id(&self) -> String {
         format!("@{}:{}", self.matrix_username, self.matrix_domain)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Writes `yaml` to a fresh temp dir as config.yaml; removed on drop.
+    struct TempConfig(PathBuf);
+
+    impl TempConfig {
+        fn new(yaml: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("mgb-config-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("config.yaml"), yaml).unwrap();
+            Self(dir)
+        }
+
+        fn load(&self) -> Result<Config, ConfigError> {
+            Config::load(self.0.join("config.yaml"))
+        }
+    }
+
+    impl Drop for TempConfig {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn yaml(matrix_extra: &str, streams: &str) -> String {
+        format!(
+            "gotify:\n  url: https://gotify.example.com\n  apiToken: tok\n\
+             matrix:\n  homeserverURL: https://matrix.example.com\n  username: bot\n  token: t\n{matrix_extra}\
+             {streams}"
+        )
+    }
+
+    fn invalid_message(result: Result<Config, ConfigError>) -> String {
+        match result {
+            Err(ConfigError::Invalid(msg)) => msg,
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+    }
+
+    const ROOM: &str = "  roomID: \"!room:example.com\"\n";
+
+    #[test]
+    fn relative_store_path_resolves_against_config_dir() {
+        let cfg = TempConfig::new(&yaml(&format!("{ROOM}  storePath: store\n"), ""));
+        let loaded = cfg.load().unwrap();
+        assert_eq!(loaded.store_path, cfg.0.join("store"));
+    }
+
+    #[test]
+    fn default_store_path_resolves_against_config_dir() {
+        let cfg = TempConfig::new(&yaml(ROOM, ""));
+        assert_eq!(cfg.load().unwrap().store_path, cfg.0.join(".gotify-matrix-bridge-store"));
+    }
+
+    #[test]
+    fn absolute_store_path_is_kept() {
+        let cfg = TempConfig::new(&yaml(&format!("{ROOM}  storePath: /var/lib/store\n"), ""));
+        assert_eq!(cfg.load().unwrap().store_path, Path::new("/var/lib/store"));
+    }
+
+    #[test]
+    fn domain_is_derived_from_homeserver_host() {
+        let cfg = TempConfig::new(&yaml(ROOM, ""));
+        assert_eq!(cfg.load().unwrap().user_id(), "@bot:matrix.example.com");
+    }
+
+    #[test]
+    fn domain_ignores_trailing_slash_and_path_but_keeps_port() {
+        assert_eq!(domain_from_homeserver("https://matrix.example.com/").unwrap(), "matrix.example.com");
+        assert_eq!(domain_from_homeserver("https://matrix.example.com/_matrix/").unwrap(), "matrix.example.com");
+        assert_eq!(domain_from_homeserver("http://localhost:8008/").unwrap(), "localhost:8008");
+    }
+
+    #[test]
+    fn invalid_homeserver_url_is_rejected() {
+        assert!(domain_from_homeserver("matrix.example.com").is_err());
+        let cfg = TempConfig::new(&yaml(ROOM, "").replace("https://matrix.example.com", "not a url"));
+        assert!(invalid_message(cfg.load()).contains("homeserverURL"));
+    }
+
+    #[test]
+    fn explicit_domain_is_kept() {
+        let cfg = TempConfig::new(&yaml(&format!("{ROOM}  matrixDomain: example.com\n"), ""));
+        assert_eq!(cfg.load().unwrap().user_id(), "@bot:example.com");
+    }
+
+    #[test]
+    fn stream_with_empty_apps_is_rejected() {
+        let cfg = TempConfig::new(&yaml("", "streams:\n  - apps: []\n    rooms: [\"!a:x\"]\n"));
+        assert!(invalid_message(cfg.load()).contains("streams[0].apps"));
+    }
+
+    #[test]
+    fn stream_with_empty_rooms_is_rejected() {
+        let cfg = TempConfig::new(&yaml("", "streams:\n  - apps: [1]\n    rooms: []\n"));
+        assert!(invalid_message(cfg.load()).contains("streams[0].rooms"));
+    }
+
+    #[test]
+    fn invalid_room_refs_are_rejected() {
+        for bad in ["room:x", "!", "#", ""] {
+            let cfg = TempConfig::new(&yaml("", &format!("streams:\n  - apps: [1]\n    rooms: [\"{bad}\"]\n")));
+            assert!(invalid_message(cfg.load()).contains("must be a room ID"), "{bad:?}");
+        }
+        let cfg = TempConfig::new(&yaml("  roomID: \"general\"\n", ""));
+        assert!(invalid_message(cfg.load()).contains("matrix.roomID"));
+    }
+
+    #[test]
+    fn valid_streams_load_with_resolved_template() {
+        let cfg = TempConfig::new(&yaml(
+            "",
+            "streams:\n  - apps: [1]\n    rooms: [\"!a:x\", \"#b:x\"]\n    template: t.md\n",
+        ));
+        let loaded = cfg.load().unwrap();
+        assert_eq!(loaded.streams[0].template_path.as_deref(), Some(cfg.0.join("t.md").as_path()));
     }
 }
