@@ -38,12 +38,19 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           TAG_URL="https://hub.docker.com/v2/repositories/controlnet/gotify-matrix-bridge/tags/${VERSION}"
-          STATUS=$(curl -s -o /tmp/tag.json -w "%{http_code}" "$TAG_URL")
-          if [ "$STATUS" = "200" ]; then
-            echo "remote_version=$VERSION" >> "$GITHUB_OUTPUT"
-          else
-            echo "remote_version=" >> "$GITHUB_OUTPUT"
-          fi
+          for attempt in 1 2 3; do
+            STATUS=$(curl -sS --max-time 30 -o /dev/null -w "%{http_code}" "$TAG_URL") || true
+            case "$STATUS" in
+              200) echo "remote_version=$VERSION" >> "$GITHUB_OUTPUT"; exit 0 ;;
+              404) echo "remote_version=" >> "$GITHUB_OUTPUT"; exit 0 ;;
+            esac
+            echo "Docker Hub tag check attempt $attempt/3 got HTTP ${STATUS:-000}" >&2
+            if [ "$attempt" -lt 3 ]; then
+              sleep 5
+            fi
+          done
+          echo "Cannot tell whether tag $VERSION exists on Docker Hub (last HTTP ${STATUS:-000}); refusing to publish" >&2
+          exit 1
 
   build:
     name: Build (${{ matrix.arch }})
@@ -137,11 +144,13 @@ jobs:
             $(printf '${{ env.IMAGE_NAME }}@sha256:%s ' *)
           docker buildx imagetools inspect ${{ env.IMAGE_NAME }}:${{ needs.check-version.outputs.local-version }}
 
-      - name: Create GitHub release tag
-        uses: marvinpinto/action-automatic-releases@latest
-        with:
-          repo_token: ${{ secrets.ADMIN_PAT }}
-          automatic_release_tag: v${{ needs.check-version.outputs.local-version }}
-          title: "[${{ needs.check-version.outputs.local-version }}] gotify-matrix Bridge Release"
-          prerelease: false
-          draft: true
+      - name: Create GitHub draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check-version.outputs.local-version }}
+        run: |
+          if gh release view "v${VERSION}" > /dev/null 2>&1; then
+            echo "Release v${VERSION} already exists; skipping"
+          else
+            gh release create "v${VERSION}" --target "${GITHUB_SHA}" --title "[${VERSION}] Gotify-Matrix Bridge Release" --generate-notes --draft
+          fi

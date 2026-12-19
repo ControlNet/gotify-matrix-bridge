@@ -2,7 +2,6 @@ name: Test Build
 
 on:
   push:
-    branches-ignore: [master]
   pull_request:
 
 jobs:
@@ -12,8 +11,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # With no arguments, rustup installs the toolchain and components pinned in rust-toolchain.toml.
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        run: rustup toolchain install
 
-      - name: Build
-        run: cargo build
+      - name: Test
+        run: cargo test --locked
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
