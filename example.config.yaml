@@ -4,12 +4,19 @@ gotify:
 
 matrix:
   homeserverURL: https://matrix.example.com
-  matrixDomain: example.com        # optional; derived from homeserver when omitted
-  username: bot
   token: MATRIX_ACCESS_TOKEN
+  # matrixDomain, username and deviceID are optional. When omitted, they are
+  # detected from the token via /account/whoami at startup. When set, the
+  # bridge checks that the token belongs to that user and keeps the deviceID
+  # as given (useful for an existing store created with another device ID).
+  # matrixDomain: example.com      # server name of the user ID; defaults to the homeserverURL host
+  # username: bot                  # localpart only; the user ID becomes @bot:<matrixDomain>
+  # deviceID: MGBRIDGE             # must match the token's device for encryption keys to work
   roomID: "!defaultroom:example.com"  # default room (!id or #alias) to send messages to if no stream matches
-  encrypted: true
-  deviceID: MGBRIDGE
+  # false: always send plaintext, even into end-to-end encrypted rooms.
+  # true:  enable end-to-end encryption (keeps a background sync running and
+  #        encrypts messages in encrypted rooms).
+  encrypted: false
   storePath: .gotify-matrix-bridge-store  # path to store the matrix sdk sqlite database
 
 # Read the template on each message and apply simple placeholder replacements.

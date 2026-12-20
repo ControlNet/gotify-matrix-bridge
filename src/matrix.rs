@@ -4,11 +4,13 @@ use matrix_sdk::{
     authentication::matrix::MatrixSession,
     config::{RequestConfig, SyncSettings},
     room::Room,
+    reqwest::StatusCode,
     ruma::{
         api::client::filter::FilterDefinition,
-        api::error::{Error as ClientApiError, ErrorKind},
+        api::client::message::send_message_event,
+        api::error::{Error as ClientApiError, ErrorBody, ErrorKind, StandardErrorBody},
         events::room::message::RoomMessageEventContent,
-        OwnedDeviceId, OwnedRoomAliasId, OwnedRoomId, OwnedUserId, RoomOrAliasId,
+        OwnedDeviceId, OwnedRoomAliasId, OwnedRoomId, OwnedUserId, RoomOrAliasId, TransactionId,
     },
     store::RoomLoadSettings,
     Client, RoomState, SessionMeta, SessionTokens,
@@ -23,6 +25,9 @@ use crate::config::Config;
 use crate::gotify::redact_token;
 use crate::health::HealthReporter;
 
+/// Device ID used when neither the config nor the homeserver names one.
+const FALLBACK_DEVICE_ID: &str = "MGBRIDGE";
+
 #[derive(Clone)]
 pub struct MatrixBridge {
     client: Client,
@@ -34,6 +39,11 @@ pub struct MatrixBridge {
 
 impl MatrixBridge {
     pub async fn new(cfg: &Config) -> anyhow::Result<Self> {
+        // Ask the homeserver whose token this is before touching the store, so a
+        // bad token fails fast and leaves no store behind.
+        let whoami = fetch_whoami(&cfg.matrix_homeserver, &cfg.matrix_token).await?;
+        let (user_id, device_id) = resolve_identity(cfg, whoami)?;
+
         create_store_dir(&cfg.store_path)
             .with_context(|| format!("creating store path {}", cfg.store_path.display()))?;
 
@@ -45,10 +55,8 @@ impl MatrixBridge {
             .await
             .context("build matrix client")?;
 
-        let user_id: OwnedUserId = cfg.user_id().parse().context("parse user id")?;
-        let device_id: OwnedDeviceId = cfg.device_id.clone().into();
         let session = MatrixSession {
-            meta: SessionMeta { user_id: user_id.clone(), device_id: device_id.clone() },
+            meta: SessionMeta { user_id, device_id },
             tokens: SessionTokens { access_token: cfg.matrix_token.clone(), refresh_token: None },
         };
         client
@@ -56,7 +64,6 @@ impl MatrixBridge {
             .restore_session(session, RoomLoadSettings::default())
             .await
             .context("restore session")?;
-        verify_session(&client, &user_id, &device_id, &cfg.matrix_token).await?;
 
         Ok(Self {
             client,
@@ -130,7 +137,18 @@ impl MatrixBridge {
 
         let html = markdown_to_html(text);
         let content = RoomMessageEventContent::text_html(text, html);
-        room.send(content).await?;
+        if self.encrypted {
+            room.send(content).await?;
+        } else {
+            // Room::send encrypts in encrypted rooms whenever the SDK has E2EE
+            // support; sending the event directly keeps it plaintext.
+            let request = send_message_event::v3::Request::new(
+                room.room_id().to_owned(),
+                TransactionId::new(),
+                &content,
+            )?;
+            self.client.send(request).await?;
+        }
         debug!("Sent message to {}", room_ref);
         Ok(())
     }
@@ -250,39 +268,128 @@ impl MatrixBridge {
     }
 }
 
-/// Checks the access token belongs to the configured user before anything else runs.
-async fn verify_session(
-    client: &Client,
-    user_id: &OwnedUserId,
-    device_id: &OwnedDeviceId,
-    token: &str,
-) -> anyhow::Result<()> {
-    let whoami = client.whoami().await.map_err(|err| {
-        let reason = if is_auth_api_error(err.as_client_api_error()) {
+/// The account behind an access token, as `GET /account/whoami` reports it.
+#[derive(Debug, serde::Deserialize)]
+struct WhoAmI {
+    user_id: OwnedUserId,
+    device_id: Option<OwnedDeviceId>,
+}
+
+/// `{homeserver}/_matrix/client/v3/account/whoami`, keeping any path prefix the
+/// homeserver URL has (e.g. `https://host/matrix/` behind a reverse proxy).
+fn whoami_url(homeserver: &str) -> anyhow::Result<url::Url> {
+    let mut url = url::Url::parse(homeserver)
+        .with_context(|| format!("invalid matrix.homeserverURL {homeserver:?}"))?;
+    let path = format!("{}/_matrix/client/v3/account/whoami", url.path().trim_end_matches('/'));
+    url.set_path(&path);
+    Ok(url)
+}
+
+/// Asks the homeserver which user and device the access token belongs to.
+/// Uses a plain HTTP client, so nothing is written to the Matrix store.
+async fn fetch_whoami(homeserver: &str, token: &str) -> anyhow::Result<WhoAmI> {
+    let fail = |reason: &str, detail: String| {
+        anyhow::anyhow!(
+            "verifying Matrix access token (whoami): {}: {}",
+            reason,
+            redact_token(&detail, token)
+        )
+    };
+    let url = whoami_url(homeserver)?;
+    let http = matrix_sdk::reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .context("build whoami HTTP client")?;
+    let response = http
+        .get(url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| fail("request failed", format!("{:#}", anyhow::Error::from(e))))?;
+    let status = response.status();
+    let body = response
+        .bytes()
+        .await
+        .map_err(|e| fail("request failed", format!("{:#}", anyhow::Error::from(e))))?;
+
+    if !status.is_success() {
+        let api_error = serde_json::from_slice::<StandardErrorBody>(&body)
+            .ok()
+            .map(|b| ClientApiError::new(status, ErrorBody::Standard(b)));
+        let reason = if status == StatusCode::UNAUTHORIZED || is_auth_api_error(api_error.as_ref()) {
             "access token rejected"
         } else {
             "request failed"
         };
-        anyhow::anyhow!(
-            "verifying Matrix access token (whoami): {}: {}",
-            reason,
-            redact_token(&err.to_string(), token)
-        )
-    })?;
-    if &whoami.user_id != user_id {
-        anyhow::bail!(
-            "Matrix access token belongs to {} but the config expects {}",
-            whoami.user_id,
-            user_id
-        );
+        let detail = match api_error {
+            Some(err) => err.to_string(),
+            None => format!("HTTP {status}: {}", String::from_utf8_lossy(&body)),
+        };
+        return Err(fail(reason, detail));
     }
-    if let Some(actual) = whoami.device_id.filter(|d| d != device_id) {
-        warn!(
-            "Matrix access token belongs to device {} but matrix.deviceID is {}; set deviceID to {} so encryption keys match the token's device",
-            actual, device_id, actual
-        );
-    }
-    Ok(())
+    serde_json::from_slice(&body).map_err(|e| fail("unexpected response", e.to_string()))
+}
+
+/// Picks the session's user and device: configured values win, and the token's
+/// own (from `whoami`) fill in whatever the config leaves out.
+fn resolve_identity(cfg: &Config, whoami: WhoAmI) -> anyhow::Result<(OwnedUserId, OwnedDeviceId)> {
+    let user_id = match (&cfg.matrix_user_id, &cfg.matrix_domain) {
+        (Some(expected), _) => {
+            let expected: OwnedUserId = expected.parse().with_context(|| {
+                format!("invalid Matrix user ID {expected:?} from matrix.username/matrixDomain")
+            })?;
+            if whoami.user_id != expected {
+                anyhow::bail!(
+                    "Matrix access token belongs to {} but the config expects {}",
+                    whoami.user_id,
+                    expected
+                );
+            }
+            expected
+        }
+        (None, Some(domain)) => {
+            if whoami.user_id.server_name().as_str() != domain {
+                anyhow::bail!(
+                    "Matrix access token belongs to {} but matrix.matrixDomain is {}",
+                    whoami.user_id,
+                    domain
+                );
+            }
+            info!("Using Matrix user {} from the access token", whoami.user_id);
+            whoami.user_id
+        }
+        (None, None) => {
+            info!("Using Matrix user {} from the access token", whoami.user_id);
+            whoami.user_id
+        }
+    };
+
+    let device_id = match (&cfg.device_id, whoami.device_id) {
+        (Some(configured), actual) => {
+            let configured = OwnedDeviceId::from(configured.as_str());
+            if let Some(actual) = actual.filter(|d| d != &configured) {
+                warn!(
+                    "Matrix access token belongs to device {} but matrix.deviceID is {}; set deviceID to {} so encryption keys match the token's device",
+                    actual, configured, actual
+                );
+            }
+            configured
+        }
+        (None, Some(actual)) => {
+            info!("Using Matrix device {} from the access token", actual);
+            actual
+        }
+        (None, None) => {
+            if cfg.encrypted {
+                warn!(
+                    "The homeserver reported no device for the access token; using {}. Set matrix.deviceID to the token's device so encryption keys match",
+                    FALLBACK_DEVICE_ID
+                );
+            }
+            OwnedDeviceId::from(FALLBACK_DEVICE_ID)
+        }
+    };
+    Ok((user_id, device_id))
 }
 
 /// Whether `err` (from a Matrix call) means the homeserver no longer accepts the
@@ -385,5 +492,383 @@ mod tests {
         let mode = std::fs::metadata(&store).unwrap().permissions().mode() & 0o777;
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(mode, 0o700);
+    }
+
+    #[test]
+    fn whoami_url_handles_trailing_slashes_and_path_prefixes() {
+        for (homeserver, expected) in [
+            ("https://matrix.example.com", "https://matrix.example.com/_matrix/client/v3/account/whoami"),
+            ("https://matrix.example.com/", "https://matrix.example.com/_matrix/client/v3/account/whoami"),
+            ("http://localhost:8008//", "http://localhost:8008/_matrix/client/v3/account/whoami"),
+            ("https://example.com/matrix", "https://example.com/matrix/_matrix/client/v3/account/whoami"),
+            ("https://example.com/matrix/", "https://example.com/matrix/_matrix/client/v3/account/whoami"),
+        ] {
+            assert_eq!(whoami_url(homeserver).unwrap().as_str(), expected, "{homeserver}");
+        }
+        assert!(whoami_url("not a url").is_err());
+    }
+
+    // --- Mock homeserver -------------------------------------------------
+
+    const TOKEN: &str = "syt_secret_access_token";
+    const ROOM_ID: &str = "!enc:example.com";
+
+    #[derive(Debug, Clone)]
+    struct MockRequest {
+        method: String,
+        path: String,
+        authorization: Option<String>,
+        body: String,
+    }
+
+    type Handler = dyn Fn(&MockRequest) -> (u16, serde_json::Value) + Send + Sync;
+
+    /// A plain-HTTP homeserver on 127.0.0.1 that records every request and
+    /// answers through `handler`, one request per connection.
+    struct MockHomeserver {
+        url: String,
+        requests: Arc<Mutex<Vec<MockRequest>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl MockHomeserver {
+        async fn start(
+            handler: impl Fn(&MockRequest) -> (u16, serde_json::Value) + Send + Sync + 'static,
+        ) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let requests: Arc<Mutex<Vec<MockRequest>>> = Default::default();
+            let handler: Arc<Handler> = Arc::new(handler);
+            let recorded = requests.clone();
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else { return };
+                    let (recorded, handler) = (recorded.clone(), handler.clone());
+                    tokio::spawn(async move {
+                        let _ = serve(stream, recorded, handler).await;
+                    });
+                }
+            });
+            Self { url, requests, task }
+        }
+
+        fn requests(&self) -> Vec<MockRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+
+        fn requests_to(&self, path: &str) -> Vec<MockRequest> {
+            self.requests().into_iter().filter(|r| r.path == path).collect()
+        }
+    }
+
+    impl Drop for MockHomeserver {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn serve(
+        mut stream: tokio::net::TcpStream,
+        recorded: Arc<Mutex<Vec<MockRequest>>>,
+        handler: Arc<Handler>,
+    ) -> std::io::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                return Ok(());
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let mut lines = head.lines();
+        let mut request_line = lines.next().unwrap_or_default().split_whitespace();
+        let method = request_line.next().unwrap_or_default().to_owned();
+        let target = request_line.next().unwrap_or_default();
+        let path = target.split('?').next().unwrap_or_default().to_owned();
+        let mut content_length = 0;
+        let mut authorization = None;
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                match name.trim().to_ascii_lowercase().as_str() {
+                    "content-length" => content_length = value.trim().parse().unwrap_or(0),
+                    "authorization" => authorization = Some(value.trim().to_owned()),
+                    _ => {}
+                }
+            }
+        }
+        while buf.len() < header_end + content_length {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let body = String::from_utf8_lossy(&buf[header_end..]).into_owned();
+        let request = MockRequest { method, path, authorization, body };
+        let (status, json) = handler(&request);
+        recorded.lock().unwrap().push(request);
+        let json = json.to_string();
+        let response = format!(
+            "HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+            json.len()
+        );
+        stream.write_all(response.as_bytes()).await?;
+        stream.shutdown().await
+    }
+
+    fn not_found() -> (u16, serde_json::Value) {
+        (404, serde_json::json!({"errcode": "M_UNRECOGNIZED", "error": "Unrecognized request"}))
+    }
+
+    fn whoami_ok(user: &str, device: Option<&str>) -> (u16, serde_json::Value) {
+        let mut body = serde_json::json!({"user_id": user});
+        if let Some(device) = device {
+            body["device_id"] = device.into();
+        }
+        (200, body)
+    }
+
+    /// One `/sync` response in which the bot has joined an encrypted room.
+    fn encrypted_room_sync() -> serde_json::Value {
+        let state = |kind: &str, key: &str, content: serde_json::Value, n: u32| {
+            serde_json::json!({
+                "type": kind, "state_key": key, "content": content,
+                "sender": "@bot:example.com", "event_id": format!("$state{n}"),
+                "origin_server_ts": 1_700_000_000_000u64 + n as u64,
+            })
+        };
+        serde_json::json!({
+            "next_batch": "s1",
+            "rooms": {"join": {ROOM_ID: {
+                "state": {"events": [
+                    state("m.room.create", "", serde_json::json!({"room_version": "11"}), 1),
+                    state("m.room.member", "@bot:example.com", serde_json::json!({"membership": "join"}), 2),
+                    state("m.room.encryption", "", serde_json::json!({"algorithm": "m.megolm.v1.aes-sha2"}), 3),
+                ]},
+                "timeline": {"events": [], "limited": false},
+            }}},
+        })
+    }
+
+    /// Store directory under the system temp dir, removed on drop.
+    struct TempStore(std::path::PathBuf);
+
+    impl TempStore {
+        fn new() -> Self {
+            Self(std::env::temp_dir().join(format!("mgb-matrix-{}", uuid::Uuid::new_v4())))
+        }
+    }
+
+    impl Drop for TempStore {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_config(homeserver: &str, store: &TempStore) -> Config {
+        Config {
+            gotify_url: "wss://gotify.example.com".into(),
+            gotify_token: "gotify".into(),
+            matrix_homeserver: homeserver.into(),
+            matrix_domain: None,
+            matrix_user_id: None,
+            matrix_token: TOKEN.into(),
+            matrix_room: Some(ROOM_ID.into()),
+            encrypted: false,
+            device_id: None,
+            store_path: store.0.join("store"),
+            streams: Vec::new(),
+            debug: false,
+            template_path: "t.md".into(),
+        }
+    }
+
+    const WHOAMI_PATH: &str = "/_matrix/client/v3/account/whoami";
+
+    /// A homeserver for `@bot:example.com` on device `TOKENDEV` with one encrypted room.
+    async fn homeserver_with_encrypted_room(send_status: u16) -> MockHomeserver {
+        MockHomeserver::start(move |req| match req.path.as_str() {
+            WHOAMI_PATH => whoami_ok("@bot:example.com", Some("TOKENDEV")),
+            "/_matrix/client/versions" => {
+                (200, serde_json::json!({"versions": ["v1.1", "v1.5", "v1.11"]}))
+            }
+            "/_matrix/client/v3/sync" => (200, encrypted_room_sync()),
+            p if req.method == "PUT" && p.contains("/send/") => match send_status {
+                200 => (200, serde_json::json!({"event_id": "$sent"})),
+                status => (
+                    status,
+                    serde_json::json!({"errcode": "M_UNKNOWN_TOKEN", "error": "Invalid access token"}),
+                ),
+            },
+            _ => not_found(),
+        })
+        .await
+    }
+
+    async fn synced_bridge(cfg: &Config) -> MatrixBridge {
+        let bridge = MatrixBridge::new(cfg).await.unwrap();
+        bridge.client.sync_once(SyncSettings::default()).await.unwrap();
+        let room = bridge.get_joined_room(ROOM_ID).await.unwrap().expect("joined room");
+        assert!(room.encryption_state().is_encrypted(), "test room must be encrypted");
+        bridge
+    }
+
+    #[tokio::test]
+    async fn unencrypted_mode_sends_plaintext_into_encrypted_room() {
+        let server = homeserver_with_encrypted_room(200).await;
+        let store = TempStore::new();
+        let bridge = synced_bridge(&test_config(&server.url, &store)).await;
+
+        bridge.send_markdown(ROOM_ID, "**hello** world").await.unwrap();
+
+        let sends: Vec<_> = server.requests().into_iter().filter(|r| r.method == "PUT").collect();
+        assert_eq!(sends.len(), 1, "{sends:?}");
+        let send = &sends[0];
+        assert!(
+            send.path.starts_with("/_matrix/client/v3/rooms/!enc:example.com/send/m.room.message/"),
+            "{}",
+            send.path
+        );
+        assert_eq!(send.authorization.as_deref(), Some(format!("Bearer {TOKEN}").as_str()));
+        let body: serde_json::Value = serde_json::from_str(&send.body).unwrap();
+        assert_eq!(body["msgtype"], "m.text");
+        assert_eq!(body["body"], "**hello** world");
+        assert_eq!(body["format"], "org.matrix.custom.html");
+        assert_eq!(body["formatted_body"], "<p><strong>hello</strong> world</p>\n");
+        assert!(body.get("ciphertext").is_none());
+        assert!(
+            server.requests().iter().all(|r| !r.path.contains("m.room.encrypted")),
+            "nothing may be sent encrypted"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_token_on_plaintext_send_is_an_auth_error() {
+        let server = homeserver_with_encrypted_room(401).await;
+        let store = TempStore::new();
+        let bridge = synced_bridge(&test_config(&server.url, &store)).await;
+
+        let err = bridge.send_markdown(ROOM_ID, "hello").await.unwrap_err();
+        assert!(is_auth_error(&err), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn whoami_fills_in_omitted_user_and_device() {
+        let server = homeserver_with_encrypted_room(200).await;
+        let store = TempStore::new();
+        let bridge = MatrixBridge::new(&test_config(&server.url, &store)).await.unwrap();
+
+        assert_eq!(bridge.client.user_id().unwrap(), "@bot:example.com");
+        assert_eq!(bridge.client.device_id().unwrap(), "TOKENDEV");
+        let whoami = server.requests_to(WHOAMI_PATH);
+        assert_eq!(whoami.len(), 1, "whoami must be asked exactly once");
+        assert_eq!(whoami[0].authorization.as_deref(), Some(format!("Bearer {TOKEN}").as_str()));
+    }
+
+    #[tokio::test]
+    async fn whoami_keeps_homeserver_path_prefix() {
+        let server = MockHomeserver::start(|req| match req.path.as_str() {
+            "/prefix/_matrix/client/v3/account/whoami" => whoami_ok("@bot:example.com", Some("DEV")),
+            _ => not_found(),
+        })
+        .await;
+        let store = TempStore::new();
+        let whoami = fetch_whoami(&format!("{}/prefix/", server.url), TOKEN).await.unwrap();
+        assert_eq!(whoami.user_id, "@bot:example.com");
+        assert_eq!(server.requests_to("/prefix/_matrix/client/v3/account/whoami").len(), 1);
+        assert!(!store.0.exists());
+    }
+
+    #[tokio::test]
+    async fn explicit_identity_matching_the_token_is_used() {
+        let server = homeserver_with_encrypted_room(200).await;
+        let store = TempStore::new();
+        let mut cfg = test_config(&server.url, &store);
+        cfg.matrix_user_id = Some("@bot:example.com".into());
+        cfg.matrix_domain = Some("example.com".into());
+        cfg.device_id = Some("MYDEVICE".into());
+
+        let bridge = MatrixBridge::new(&cfg).await.unwrap();
+        assert_eq!(bridge.client.user_id().unwrap(), "@bot:example.com");
+        assert_eq!(bridge.client.device_id().unwrap(), "MYDEVICE", "explicit deviceID wins");
+    }
+
+    #[tokio::test]
+    async fn missing_whoami_device_falls_back_to_default() {
+        let server = MockHomeserver::start(|req| match req.path.as_str() {
+            WHOAMI_PATH => whoami_ok("@bot:example.com", None),
+            _ => not_found(),
+        })
+        .await;
+        let store = TempStore::new();
+        let mut cfg = test_config(&server.url, &store);
+        cfg.encrypted = true;
+
+        let bridge = MatrixBridge::new(&cfg).await.unwrap();
+        assert_eq!(bridge.client.device_id().unwrap(), FALLBACK_DEVICE_ID);
+    }
+
+    async fn new_bridge_error(cfg: &Config) -> String {
+        let err = match MatrixBridge::new(cfg).await {
+            Ok(_) => panic!("MatrixBridge::new should fail"),
+            Err(err) => format!("{err:#}"),
+        };
+        assert!(!cfg.store_path.exists(), "store must not be created: {err}");
+        assert!(!err.contains(TOKEN), "token leaked: {err}");
+        err
+    }
+
+    #[tokio::test]
+    async fn whoami_rejects_mismatched_username() {
+        let server = homeserver_with_encrypted_room(200).await;
+        let store = TempStore::new();
+        let mut cfg = test_config(&server.url, &store);
+        cfg.matrix_user_id = Some("@other:example.com".into());
+
+        let err = new_bridge_error(&cfg).await;
+        assert!(err.contains("belongs to @bot:example.com"), "{err}");
+        assert!(err.contains("@other:example.com"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn whoami_rejects_mismatched_domain() {
+        let server = homeserver_with_encrypted_room(200).await;
+        let store = TempStore::new();
+        let mut cfg = test_config(&server.url, &store);
+        cfg.matrix_domain = Some("other.org".into());
+
+        let err = new_bridge_error(&cfg).await;
+        assert!(err.contains("matrix.matrixDomain is other.org"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn whoami_reports_rejected_token_without_leaking_it() {
+        for (status, body) in [
+            (401, serde_json::json!({"errcode": "M_UNKNOWN_TOKEN", "error": format!("Unknown token {TOKEN}")})),
+            (401, serde_json::json!({"oops": TOKEN})),
+            (403, serde_json::json!({"errcode": "M_UNKNOWN_TOKEN", "error": "Unknown token"})),
+        ] {
+            let server = MockHomeserver::start(move |_| (status, body.clone())).await;
+            let store = TempStore::new();
+
+            let err = new_bridge_error(&test_config(&server.url, &store)).await;
+            assert!(err.contains("access token rejected"), "{status}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn whoami_other_failures_are_not_token_rejections() {
+        let server = MockHomeserver::start(|_| (500, serde_json::json!({"errcode": "M_UNKNOWN", "error": "boom"}))).await;
+        let store = TempStore::new();
+
+        let err = new_bridge_error(&test_config(&server.url, &store)).await;
+        assert!(err.contains("request failed"), "{err}");
+        assert!(!err.contains("access token rejected"), "{err}");
     }
 }

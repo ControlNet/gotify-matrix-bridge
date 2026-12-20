@@ -26,14 +26,17 @@ pub struct MatrixSection {
     pub homeserver_url: String,
     #[serde(rename = "matrixDomain", default)]
     pub matrix_domain: Option<String>,
-    pub username: String,
+    /// Optional: when omitted, the user ID comes from the token via `whoami`.
+    #[serde(default)]
+    pub username: Option<String>,
     pub token: String,
     #[serde(rename = "roomID")]
     pub room_id: Option<String>,
     #[serde(default)]
     pub encrypted: bool,
-    #[serde(rename = "deviceID", default = "default_device_id")]
-    pub device_id: String,
+    /// Optional: when omitted, the device ID comes from the token via `whoami`.
+    #[serde(rename = "deviceID", default)]
+    pub device_id: Option<String>,
     #[serde(rename = "storePath", default = "default_store_path")]
     pub store_path: PathBuf,
 }
@@ -53,10 +56,6 @@ fn default_template_path() -> PathBuf {
     PathBuf::from("messageTamplate.md")
 }
 
-fn default_device_id() -> String {
-    "MGBRIDGE".to_string()
-}
-
 fn default_store_path() -> PathBuf {
     PathBuf::from(".gotify-matrix-bridge-store")
 }
@@ -66,12 +65,16 @@ pub struct Config {
     pub gotify_url: String,
     pub gotify_token: String,
     pub matrix_homeserver: String,
-    pub matrix_domain: String,
-    pub matrix_username: String,
+    /// `matrix.matrixDomain` as configured; `None` when omitted.
+    pub matrix_domain: Option<String>,
+    /// `@username:domain` when `matrix.username` is set, with the domain taken
+    /// from `matrixDomain` or the homeserver URL; `None` to use the token's user.
+    pub matrix_user_id: Option<String>,
     pub matrix_token: String,
     pub matrix_room: Option<String>,
     pub encrypted: bool,
-    pub device_id: String,
+    /// `matrix.deviceID` as configured; `None` to use the token's device.
+    pub device_id: Option<String>,
     pub store_path: PathBuf,
     pub streams: Vec<StreamSection>,
     pub debug: bool,
@@ -111,6 +114,16 @@ fn validate_room_ref(field: &str, room: &str) -> Result<(), ConfigError> {
     }
 }
 
+/// Optional fields may be omitted, but an explicitly empty value is a mistake.
+fn validate_not_blank(field: &str, value: Option<&str>) -> Result<(), ConfigError> {
+    match value {
+        Some(v) if v.trim().is_empty() => Err(ConfigError::Invalid(format!(
+            "{field} must not be empty; remove it to detect it from matrix.token"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Server name for the Matrix user ID: the homeserver URL's host, plus its port if given.
 fn domain_from_homeserver(homeserver_url: &str) -> Result<String, ConfigError> {
     let invalid = |reason: String| {
@@ -143,9 +156,9 @@ impl Config {
         if raw.matrix.homeserver_url.is_empty() {
             return Err(ConfigError::Invalid("matrix.homeserverURL is required".into()));
         }
-        if raw.matrix.username.is_empty() {
-            return Err(ConfigError::Invalid("matrix.username is required".into()));
-        }
+        validate_not_blank("matrix.username", raw.matrix.username.as_deref())?;
+        validate_not_blank("matrix.matrixDomain", raw.matrix.matrix_domain.as_deref())?;
+        validate_not_blank("matrix.deviceID", raw.matrix.device_id.as_deref())?;
         if raw.matrix.token.is_empty() {
             return Err(ConfigError::Invalid("matrix.token is required".into()));
         }
@@ -169,10 +182,10 @@ impl Config {
             }
         }
 
-        let domain = match raw.matrix.matrix_domain.clone() {
-            Some(domain) => domain,
-            None => domain_from_homeserver(&raw.matrix.homeserver_url)?,
-        };
+        // Validates the homeserver URL even when the domain is not needed.
+        let homeserver_domain = domain_from_homeserver(&raw.matrix.homeserver_url)?;
+        let domain = raw.matrix.matrix_domain.clone().unwrap_or(homeserver_domain);
+        let user_id = raw.matrix.username.as_ref().map(|name| format!("@{name}:{domain}"));
 
         let resolve = |p: &Path| if p.is_absolute() { p.to_path_buf() } else { base_dir.join(p) };
         let resolved_template_path = resolve(&raw.template_path);
@@ -191,8 +204,8 @@ impl Config {
             gotify_url: to_ws_scheme(&raw.gotify.url),
             gotify_token: raw.gotify.api_token,
             matrix_homeserver: raw.matrix.homeserver_url,
-            matrix_domain: domain,
-            matrix_username: raw.matrix.username,
+            matrix_domain: raw.matrix.matrix_domain,
+            matrix_user_id: user_id,
             matrix_token: raw.matrix.token,
             matrix_room: raw.matrix.room_id,
             encrypted: raw.matrix.encrypted,
@@ -202,10 +215,6 @@ impl Config {
             debug: raw.debug,
             template_path: resolved_template_path,
         })
-    }
-
-    pub fn user_id(&self) -> String {
-        format!("@{}:{}", self.matrix_username, self.matrix_domain)
     }
 }
 
@@ -274,7 +283,7 @@ mod tests {
     #[test]
     fn domain_is_derived_from_homeserver_host() {
         let cfg = TempConfig::new(&yaml(ROOM, ""));
-        assert_eq!(cfg.load().unwrap().user_id(), "@bot:matrix.example.com");
+        assert_eq!(cfg.load().unwrap().matrix_user_id.as_deref(), Some("@bot:matrix.example.com"));
     }
 
     #[test]
@@ -294,7 +303,9 @@ mod tests {
     #[test]
     fn explicit_domain_is_kept() {
         let cfg = TempConfig::new(&yaml(&format!("{ROOM}  matrixDomain: example.com\n"), ""));
-        assert_eq!(cfg.load().unwrap().user_id(), "@bot:example.com");
+        let loaded = cfg.load().unwrap();
+        assert_eq!(loaded.matrix_user_id.as_deref(), Some("@bot:example.com"));
+        assert_eq!(loaded.matrix_domain.as_deref(), Some("example.com"));
     }
 
     #[test]
@@ -327,5 +338,73 @@ mod tests {
         ));
         let loaded = cfg.load().unwrap();
         assert_eq!(loaded.streams[0].template_path.as_deref(), Some(cfg.0.join("t.md").as_path()));
+    }
+
+    const MINIMAL: &str = "gotify:\n  url: https://gotify.example.com\n  apiToken: tok\n\
+                           matrix:\n  homeserverURL: https://matrix.example.com\n  token: t\n  roomID: \"!room:example.com\"\n";
+
+    #[test]
+    fn minimal_config_leaves_identity_to_whoami() {
+        let loaded = TempConfig::new(MINIMAL).load().unwrap();
+        assert_eq!(loaded.matrix_user_id, None);
+        assert_eq!(loaded.matrix_domain, None);
+        assert_eq!(loaded.device_id, None);
+        assert!(!loaded.encrypted);
+    }
+
+    #[test]
+    fn explicit_identity_values_are_kept() {
+        let cfg = TempConfig::new(&yaml(
+            &format!("{ROOM}  matrixDomain: example.com\n  deviceID: MYDEVICE\n  encrypted: true\n"),
+            "",
+        ));
+        let loaded = cfg.load().unwrap();
+        assert_eq!(loaded.matrix_user_id.as_deref(), Some("@bot:example.com"));
+        assert_eq!(loaded.matrix_domain.as_deref(), Some("example.com"));
+        assert_eq!(loaded.device_id.as_deref(), Some("MYDEVICE"));
+        assert!(loaded.encrypted);
+    }
+
+    #[test]
+    fn explicit_domain_without_username_is_kept() {
+        let cfg = TempConfig::new(&format!("{MINIMAL}  matrixDomain: example.com\n"));
+        let loaded = cfg.load().unwrap();
+        assert_eq!(loaded.matrix_user_id, None);
+        assert_eq!(loaded.matrix_domain.as_deref(), Some("example.com"));
+    }
+
+    #[test]
+    fn empty_identity_values_are_rejected() {
+        for (field, value) in [
+            ("username", "\"\""),
+            ("username", "\"  \""),
+            ("matrixDomain", "\"\""),
+            ("matrixDomain", "\" \""),
+            ("deviceID", "\"\""),
+            ("deviceID", "\"\\t\""),
+        ] {
+            let cfg = TempConfig::new(&format!("{MINIMAL}  {field}: {value}\n"));
+            let msg = invalid_message(cfg.load());
+            assert!(msg.contains(&format!("matrix.{field}")), "{field}={value}: {msg}");
+        }
+    }
+
+    #[test]
+    fn invalid_homeserver_url_is_rejected_without_username() {
+        for bad in ["not a url", "matrix.example.com", "unix:/run/matrix.sock"] {
+            let cfg = TempConfig::new(&MINIMAL.replace("https://matrix.example.com", bad));
+            assert!(invalid_message(cfg.load()).contains("homeserverURL"), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn example_config_parses() {
+        let example = include_str!("../example.config.yaml");
+        let loaded = TempConfig::new(example).load().unwrap();
+        assert_eq!(loaded.matrix_user_id, None);
+        assert_eq!(loaded.matrix_domain, None);
+        assert_eq!(loaded.device_id, None);
+        assert!(!loaded.encrypted);
+        assert_eq!(loaded.streams.len(), 2);
     }
 }
