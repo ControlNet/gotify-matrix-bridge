@@ -10,7 +10,7 @@
     </a>
 </div>
 
-Bridge bot that forwards Gotify notifications to Matrix rooms. Compared with [Ondolin/gotify-matrix-bot](https://github.com/Ondolin/gotify-matrix-bot),  it supports multi-stream routing (map app IDs to one or many rooms), optional per-stream templates, and optional end-to-end encryption.
+Bridge bot that forwards Gotify notifications to Matrix rooms. Compared with [Ondolin/gotify-matrix-bot](https://github.com/Ondolin/gotify-matrix-bot), it supports multi-stream routing (map app IDs to one or many rooms), optional per-stream templates, and optional end-to-end encryption.
 
 ## Quick start
 ### Docker
@@ -33,4 +33,18 @@ cargo run --release -- -c config.yaml
 
 See [example.config.yaml](/example.config.yaml) for a full sample.
 
+`username`, `matrixDomain` and `deviceID` are optional. When omitted, they are resolved from `matrix.token` via `/account/whoami`.
+
 Notes: Currently still not in production.
+
+## End-to-end encryption
+
+- `matrix.encrypted: false` (default) always sends plaintext, even into encrypted rooms.
+- `matrix.encrypted: true` encrypts messages in encrypted rooms. Plain rooms still receive plaintext.
+
+To clear Element's unverified-device warning (needs `encrypted: true`), either set `matrix.recoveryKey` to the bot account's recovery key, or verify interactively while the container is running:
+
+```bash
+docker exec -it gotify-matrix-bridge gotify-matrix-bridge -c config.yaml --verify
+docker exec -it gotify-matrix-bridge gotify-matrix-bridge -c config.yaml --verify --user @you:example.com   # sends the request to you
+```
