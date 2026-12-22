@@ -8,6 +8,7 @@ mod health;
 mod matrix;
 mod router;
 mod template;
+mod verify;
 
 use crate::config::Config;
 use crate::delivery::{Dispatcher, SendFn};
@@ -16,6 +17,7 @@ use crate::template::TemplateEngine;
 use anyhow::Context;
 use futures::FutureExt;
 use log::{info, LevelFilter};
+use matrix_sdk::ruma::OwnedUserId;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,6 +38,34 @@ struct Cli {
     /// Run healthcheck and exit (0 = healthy, 1 = unhealthy)
     #[structopt(long = "healthcheck")]
     healthcheck: bool,
+
+    /// Verify this bot's Matrix device interactively, then exit
+    #[structopt(long = "verify")]
+    verify: bool,
+
+    /// With --verify: the Matrix user to verify with, e.g. @alice:example.com
+    #[structopt(long = "user", value_name = "MXID")]
+    user: Option<String>,
+}
+
+impl Cli {
+    /// Rejects flag combinations that make no sense and returns the parsed --user.
+    fn verify_target(&self) -> anyhow::Result<Option<OwnedUserId>> {
+        if self.verify && self.healthcheck {
+            anyhow::bail!("--verify cannot be combined with --healthcheck");
+        }
+        if self.user.is_some() && !self.verify {
+            anyhow::bail!("--user requires --verify");
+        }
+        self.user
+            .as_ref()
+            .map(|user| {
+                OwnedUserId::try_from(user.as_str()).with_context(|| {
+                    format!("--user {user:?} is not a Matrix user ID like @alice:example.com")
+                })
+            })
+            .transpose()
+    }
 }
 
 #[tokio::main]
@@ -46,6 +76,16 @@ async fn main() -> anyhow::Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let cli = Cli::from_args();
+    let verify_target = cli.verify_target()?;
+    if cli.verify {
+        install_logger(log_level(cli.log_level.as_deref()).unwrap_or(LevelFilter::Warn));
+        let result = verify::run_verify_cli(&cli.config, verify_target).await;
+        if let Err(err) = &result {
+            eprintln!("Verification failed: {err:#}");
+        }
+        // Not a plain return: a pending stdin read would keep the runtime alive.
+        std::process::exit(i32::from(result.is_err()));
+    }
     if cli.healthcheck {
         if let Err(err) = health::healthcheck(&cli.config) {
             eprintln!("Healthcheck failed: {err:#}");
@@ -77,7 +117,15 @@ async fn main() -> anyhow::Result<()> {
     let template_engine = TemplateEngine::new(cfg.template_path.clone());
     let router = Router::new(cfg.streams.clone(), cfg.matrix_room.clone());
     let matrix = matrix::MatrixBridge::new(&cfg).await?;
-    matrix.start_sync(cfg.encrypted, health.clone()).await?;
+    // Bound in plaintext mode too, so --verify reaches this process and is told why it
+    // cannot run, instead of opening the same Matrix store a second time.
+    #[cfg(unix)]
+    let verify_server = verify::start_verify_server(&cli.config, matrix.clone(), cfg.recovery_key.clone())
+        .map_err(|err| log::warn!("--verify is unavailable while this bridge runs: {err:#}"))
+        .ok();
+    matrix
+        .start_sync(cfg.encrypted, health.clone(), cfg.recovery_key.clone())
+        .await?;
     // Resolve and join all configured rooms (IDs or aliases); the refresh loop below retries.
     let rooms = configured_rooms(&cfg);
     matrix.prepare_rooms(&rooms).await;
@@ -123,7 +171,15 @@ async fn main() -> anyhow::Result<()> {
     gotify::listen(&cfg, |msg| dispatcher.dispatch(msg), health.clone(), shutdown_signal()?).await?;
 
     info!("Shutting down: draining delivery queues");
-    dispatcher.shutdown(Duration::from_secs(10)).await;
+    #[cfg(unix)]
+    let stop_verify = async {
+        if let Some(server) = verify_server {
+            server.shutdown().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let stop_verify = async {};
+    tokio::join!(dispatcher.shutdown(Duration::from_secs(10)), stop_verify);
     health.set_gotify_connected(false);
     health.write_once().await?;
     info!("Stopped");
@@ -148,10 +204,15 @@ fn shutdown_signal() -> anyhow::Result<impl Future<Output = ()>> {
 }
 
 fn init_logging(cfg: &Config, override_level: Option<&str>) {
-    let level = override_level
-        .and_then(|lvl| lvl.parse::<LevelFilter>().ok())
-        .unwrap_or(if cfg.debug { LevelFilter::Debug } else { LevelFilter::Info });
+    let default = if cfg.debug { LevelFilter::Debug } else { LevelFilter::Info };
+    install_logger(log_level(override_level).unwrap_or(default));
+}
 
+fn log_level(level: Option<&str>) -> Option<LevelFilter> {
+    level.and_then(|lvl| lvl.parse().ok())
+}
+
+fn install_logger(level: LevelFilter) {
     let logger = logging_builder(level).build();
     let max_level = logger.filter();
     log::set_boxed_logger(Box::new(CappedLogger(logger))).expect("logger initialized twice");
@@ -476,6 +537,7 @@ mod tests {
             matrix_room: Some("!a:x".into()),
             encrypted: false,
             device_id: None,
+            recovery_key: None,
             store_path: dir.join("store"),
             streams: vec![stream],
             debug: false,
@@ -496,6 +558,33 @@ mod tests {
         fs::remove_file(dir.0.join("default.md")).unwrap();
         let err = validate_template_files(&config_with_templates(&dir.0, None)).unwrap_err();
         assert!(format!("{err:#}").contains("templatePath"));
+    }
+
+    fn verify_target(args: &[&str]) -> Result<Option<String>, String> {
+        let argv = std::iter::once("gotify-matrix-bridge").chain(args.iter().copied());
+        Cli::from_iter_safe(argv)
+            .unwrap()
+            .verify_target()
+            .map(|user| user.map(String::from))
+            .map_err(|err| format!("{err:#}"))
+    }
+
+    #[test]
+    fn verify_arguments_are_validated() {
+        assert_eq!(verify_target(&[]), Ok(None));
+        assert_eq!(verify_target(&["--healthcheck"]), Ok(None));
+        assert_eq!(verify_target(&["--verify"]), Ok(None));
+        assert_eq!(
+            verify_target(&["--verify", "--user", "@alice:example.com"]),
+            Ok(Some("@alice:example.com".into()))
+        );
+
+        assert!(verify_target(&["--user", "@alice:example.com"]).unwrap_err().contains("requires --verify"));
+        assert!(verify_target(&["--verify", "--healthcheck"]).unwrap_err().contains("--healthcheck"));
+        for bad in ["alice", "@alice", "alice:example.com", "!room:example.com", ""] {
+            let err = verify_target(&["--verify", "--user", bad]).unwrap_err();
+            assert!(err.contains("not a Matrix user ID"), "{bad:?}: {err}");
+        }
     }
 
     #[test]

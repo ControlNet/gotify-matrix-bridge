@@ -3,6 +3,11 @@ use log::{debug, error, info, warn};
 use matrix_sdk::{
     authentication::matrix::MatrixSession,
     config::{RequestConfig, SyncSettings},
+    encryption::{
+        identities::ManualVerifyError,
+        recovery::RecoveryError,
+        secret_storage::{ImportError, SecretStorageError},
+    },
     room::Room,
     reqwest::StatusCode,
     ruma::{
@@ -13,13 +18,14 @@ use matrix_sdk::{
         OwnedDeviceId, OwnedRoomAliasId, OwnedRoomId, OwnedUserId, RoomOrAliasId, TransactionId,
     },
     store::RoomLoadSettings,
-    Client, RoomState, SessionMeta, SessionTokens,
+    Client, HttpError, RoomState, SessionMeta, SessionTokens,
 };
 use pulldown_cmark::{html, Event, Parser};
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::{sync::watch, task::JoinHandle};
 
 use crate::config::Config;
 use crate::gotify::redact_token;
@@ -35,6 +41,8 @@ pub struct MatrixBridge {
     encrypted: bool,
     /// Rooms already reported as unencrypted, so the warning shows once per room.
     warned_unencrypted: Arc<Mutex<HashSet<OwnedRoomId>>>,
+    /// Turns true once a sync succeeded, i.e. the device keys are uploaded.
+    synced: Arc<watch::Sender<bool>>,
 }
 
 impl MatrixBridge {
@@ -70,44 +78,84 @@ impl MatrixBridge {
             alias_cache: Default::default(),
             encrypted: cfg.encrypted,
             warned_unencrypted: Default::default(),
+            synced: Arc::new(watch::Sender::new(false)),
         })
     }
 
-    pub async fn start_sync(&self, encrypted: bool, health: HealthReporter) -> anyhow::Result<()> {
+    pub(crate) fn client(&self) -> &Client {
+        &self.client
+    }
+
+    pub(crate) fn is_encrypted(&self) -> bool {
+        self.encrypted
+    }
+
+    /// Completes once this process has synced with the homeserver at least once.
+    pub(crate) async fn wait_for_first_sync(&self) {
+        let _ = self.synced.subscribe().wait_for(|synced| *synced).await;
+    }
+
+    pub async fn start_sync(
+        &self,
+        encrypted: bool,
+        health: HealthReporter,
+        recovery_key: Option<String>,
+    ) -> anyhow::Result<()> {
         if encrypted {
             info!("Starting background sync for encryption support");
-            let client = self.client.clone();
-            tokio::spawn(async move {
-                let filter = FilterDefinition::default().into();
-                let mut settings = SyncSettings::default().filter(filter);
-                let mut backoff = 2u64;
-                loop {
-                    match client.sync_once(settings.clone()).await {
-                        Ok(response) => {
-                            health.mark_matrix_sync_ok();
-                            backoff = 2;
-                            settings = settings.token(response.next_batch);
-                        }
-                        Err(err) => {
-                            if is_auth_api_error(err.as_client_api_error()) {
-                                health.set_matrix_auth_failed(true);
-                                error!("Matrix sync rejected the access token: {}", err);
-                            } else {
-                                warn!("Matrix sync failed: {}", err);
-                            }
-                            warn!("Retrying Matrix sync in {}s", backoff);
-                            tokio::time::sleep(Duration::from_secs(backoff)).await;
-                            backoff = (backoff * 2).min(60);
-                        }
-                    }
-                }
-            });
+            self.spawn_sync_loop(health, recovery_key);
         } else {
+            if recovery_key.is_some() {
+                warn!("matrix.recoveryKey is ignored because matrix.encrypted is false");
+            }
             let settings = SyncSettings::default().timeout(Duration::from_millis(10_000));
             self.client.sync_once(settings).await?;
+            self.synced.send_replace(true);
             health.mark_matrix_sync_ok();
         }
         Ok(())
+    }
+
+    /// Syncs until the returned task is aborted. With a `recovery_key`, signs this
+    /// device after the first successful sync, retrying only transient failures.
+    pub(crate) fn spawn_sync_loop(
+        &self,
+        health: HealthReporter,
+        mut recovery_key: Option<String>,
+    ) -> JoinHandle<()> {
+        let client = self.client.clone();
+        let synced = self.synced.clone();
+        tokio::spawn(async move {
+            let filter = FilterDefinition::default().into();
+            let mut settings = SyncSettings::default().filter(filter);
+            let mut backoff = 2u64;
+            loop {
+                match client.sync_once(settings.clone()).await {
+                    Ok(response) => {
+                        health.mark_matrix_sync_ok();
+                        synced.send_replace(true);
+                        backoff = 2;
+                        settings = settings.token(response.next_batch);
+                        if let Some(key) = &recovery_key {
+                            if startup_recovery_finished(&client, key).await {
+                                recovery_key = None;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if is_auth_api_error(err.as_client_api_error()) {
+                            health.set_matrix_auth_failed(true);
+                            error!("Matrix sync rejected the access token: {}", err);
+                        } else {
+                            warn!("Matrix sync failed: {}", err);
+                        }
+                        warn!("Retrying Matrix sync in {}s", backoff);
+                        tokio::time::sleep(Duration::from_secs(backoff)).await;
+                        backoff = (backoff * 2).min(60);
+                    }
+                }
+            }
+        })
     }
 
     pub async fn prepare_rooms(&self, rooms: &[String]) {
@@ -265,6 +313,100 @@ impl MatrixBridge {
         }
 
         Err(anyhow::anyhow!("Room must be a room ID (!...) or alias (#...)"))
+    }
+}
+
+/// Whether this device is signed by the account's (locally trusted) cross-signing keys.
+pub(crate) async fn own_device_verified(client: &Client) -> anyhow::Result<bool> {
+    let device = client.encryption().get_own_device().await.context("reading own device")?;
+    Ok(device.is_some_and(|d| d.is_verified_with_cross_signing()))
+}
+
+/// Why a recovery key could not sign this device. `message` holds no secrets.
+#[derive(Debug)]
+pub(crate) struct RecoveryFailure {
+    pub message: String,
+    /// The homeserver was unreachable or overloaded, so trying again may work.
+    pub transient: bool,
+}
+
+/// Fetches the cross-signing keys from the account's secret storage with
+/// `recovery_key` and signs this device with them.
+pub(crate) async fn recover_and_sign(client: &Client, recovery_key: &str) -> Result<(), RecoveryFailure> {
+    let result = client.encryption().recovery().recover(recovery_key).await;
+    let token = client.access_token().unwrap_or_default();
+    let redact = |text: String| redact_token(&redact_recovery_key(&text, recovery_key), &token);
+    let verified = own_device_verified(client)
+        .await
+        .map_err(|e| RecoveryFailure { message: redact(format!("{e:#}")), transient: false })?;
+    match result {
+        Ok(()) if verified => Ok(()),
+        Ok(()) => Err(RecoveryFailure {
+            message: "the account's secret storage holds no usable cross-signing keys".into(),
+            transient: false,
+        }),
+        Err(err) if verified => {
+            // The device is signed; only the later message-key backup step failed.
+            warn!("Key backup not restored from the recovery key: {}", redact(err.to_string()));
+            Ok(())
+        }
+        Err(err) => Err(RecoveryFailure {
+            message: redact(err.to_string()),
+            transient: is_transient_recovery_error(&err),
+        }),
+    }
+}
+
+/// Masks a recovery key, in the grouped form it was given in or without spaces.
+pub(crate) fn redact_recovery_key(text: &str, key: &str) -> String {
+    let compact: String = key.split_whitespace().collect();
+    redact_token(&redact_token(text, key.trim()), &compact)
+}
+
+/// One startup recovery attempt; true when no further attempt is needed.
+async fn startup_recovery_finished(client: &Client, recovery_key: &str) -> bool {
+    match own_device_verified(client).await {
+        Ok(true) => {
+            info!("This Matrix device is already verified; matrix.recoveryKey is not needed");
+            return true;
+        }
+        Ok(false) => {}
+        Err(err) => warn!("Could not check this device's verification: {err:#}"),
+    }
+    match recover_and_sign(client, recovery_key).await {
+        Ok(()) => {
+            info!("Signed this Matrix device with the account's cross-signing keys");
+            true
+        }
+        Err(failure) if failure.transient => {
+            warn!("Matrix recovery failed, retrying after the next sync: {}", failure.message);
+            false
+        }
+        Err(failure) => {
+            error!("matrix.recoveryKey could not verify this device: {}", failure.message);
+            true
+        }
+    }
+}
+
+fn is_transient_recovery_error(err: &RecoveryError) -> bool {
+    match err {
+        RecoveryError::Sdk(e)
+        | RecoveryError::SecretStorage(
+            SecretStorageError::Sdk(e)
+            | SecretStorageError::ImportError { error: ImportError::Sdk(e), .. },
+        ) => matches!(e, matrix_sdk::Error::Http(e) if is_transient_http_error(e)),
+        RecoveryError::SecretStorage(SecretStorageError::Verification(ManualVerifyError::Http(e))) => {
+            is_transient_http_error(e)
+        }
+        _ => false,
+    }
+}
+
+fn is_transient_http_error(err: &HttpError) -> bool {
+    match err.as_client_api_error() {
+        Some(e) => e.status_code.is_server_error() || e.status_code == StatusCode::TOO_MANY_REQUESTS,
+        None => matches!(err, HttpError::Reqwest(_)),
     }
 }
 
@@ -434,7 +576,7 @@ fn markdown_to_html(md: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use matrix_sdk::ruma::api::error::{ErrorBody, StandardErrorBody, UnknownTokenErrorData};
 
@@ -482,6 +624,40 @@ mod tests {
         assert!(!is_auth_error(&anyhow::anyhow!("timed out")));
     }
 
+    fn http_error(status: u16) -> HttpError {
+        use matrix_sdk::ruma::api::{client::uiaa::UiaaResponse, error::FromHttpResponseError};
+        let error = UiaaResponse::MatrixError(api_error(status, ErrorKind::Unknown));
+        HttpError::Api(Box::new(FromHttpResponseError::Server(error)))
+    }
+
+    #[test]
+    fn only_server_side_recovery_failures_are_transient() {
+        for (status, transient) in [(500, true), (502, true), (429, true), (401, false), (403, false)] {
+            let sdk = || matrix_sdk::Error::from(http_error(status));
+            for err in [
+                RecoveryError::Sdk(sdk()),
+                RecoveryError::SecretStorage(SecretStorageError::Sdk(sdk())),
+                RecoveryError::SecretStorage(SecretStorageError::ImportError {
+                    name: "m.cross_signing.master".into(),
+                    error: ImportError::Sdk(sdk()),
+                }),
+                RecoveryError::SecretStorage(ManualVerifyError::Http(http_error(status)).into()),
+            ] {
+                assert_eq!(is_transient_recovery_error(&err), transient, "{status}: {err:?}");
+            }
+        }
+        let no_storage = SecretStorageError::MissingKeyInfo { key_id: None };
+        assert!(!is_transient_recovery_error(&RecoveryError::SecretStorage(no_storage)));
+    }
+
+    #[test]
+    fn recovery_key_is_redacted_with_and_without_spaces() {
+        let key = " EsTj 3yST y93F ";
+        let text = redact_recovery_key("bad key EsTj 3yST y93F (EsTj3ySTy93F)", key);
+        assert_eq!(text, "bad key <redacted> (<redacted>)");
+        assert_eq!(redact_recovery_key("unchanged", ""), "unchanged");
+    }
+
     #[cfg(unix)]
     #[test]
     fn new_store_dir_is_private() {
@@ -510,29 +686,30 @@ mod tests {
 
     // --- Mock homeserver -------------------------------------------------
 
-    const TOKEN: &str = "syt_secret_access_token";
+    pub(crate) const TOKEN: &str = "syt_secret_access_token";
     const ROOM_ID: &str = "!enc:example.com";
 
     #[derive(Debug, Clone)]
-    struct MockRequest {
-        method: String,
-        path: String,
-        authorization: Option<String>,
-        body: String,
+    pub(crate) struct MockRequest {
+        pub(crate) method: String,
+        pub(crate) path: String,
+        pub(crate) query: String,
+        pub(crate) authorization: Option<String>,
+        pub(crate) body: String,
     }
 
     type Handler = dyn Fn(&MockRequest) -> (u16, serde_json::Value) + Send + Sync;
 
     /// A plain-HTTP homeserver on 127.0.0.1 that records every request and
     /// answers through `handler`, one request per connection.
-    struct MockHomeserver {
-        url: String,
+    pub(crate) struct MockHomeserver {
+        pub(crate) url: String,
         requests: Arc<Mutex<Vec<MockRequest>>>,
         task: tokio::task::JoinHandle<()>,
     }
 
     impl MockHomeserver {
-        async fn start(
+        pub(crate) async fn start(
             handler: impl Fn(&MockRequest) -> (u16, serde_json::Value) + Send + Sync + 'static,
         ) -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -552,11 +729,11 @@ mod tests {
             Self { url, requests, task }
         }
 
-        fn requests(&self) -> Vec<MockRequest> {
+        pub(crate) fn requests(&self) -> Vec<MockRequest> {
             self.requests.lock().unwrap().clone()
         }
 
-        fn requests_to(&self, path: &str) -> Vec<MockRequest> {
+        pub(crate) fn requests_to(&self, path: &str) -> Vec<MockRequest> {
             self.requests().into_iter().filter(|r| r.path == path).collect()
         }
     }
@@ -590,7 +767,8 @@ mod tests {
         let mut request_line = lines.next().unwrap_or_default().split_whitespace();
         let method = request_line.next().unwrap_or_default().to_owned();
         let target = request_line.next().unwrap_or_default();
-        let path = target.split('?').next().unwrap_or_default().to_owned();
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let (path, query) = (path.to_owned(), query.to_owned());
         let mut content_length = 0;
         let mut authorization = None;
         for line in lines {
@@ -610,7 +788,11 @@ mod tests {
             buf.extend_from_slice(&chunk[..n]);
         }
         let body = String::from_utf8_lossy(&buf[header_end..]).into_owned();
-        let request = MockRequest { method, path, authorization, body };
+        let request = MockRequest { method, path, query, authorization, body };
+        if path_is_sync(&request.path) {
+            // Answers are immediate; keep a sync loop from spinning.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let (status, json) = handler(&request);
         recorded.lock().unwrap().push(request);
         let json = json.to_string();
@@ -622,11 +804,15 @@ mod tests {
         stream.shutdown().await
     }
 
-    fn not_found() -> (u16, serde_json::Value) {
+    fn path_is_sync(path: &str) -> bool {
+        path.ends_with("/v3/sync")
+    }
+
+    pub(crate) fn not_found() -> (u16, serde_json::Value) {
         (404, serde_json::json!({"errcode": "M_UNRECOGNIZED", "error": "Unrecognized request"}))
     }
 
-    fn whoami_ok(user: &str, device: Option<&str>) -> (u16, serde_json::Value) {
+    pub(crate) fn whoami_ok(user: &str, device: Option<&str>) -> (u16, serde_json::Value) {
         let mut body = serde_json::json!({"user_id": user});
         if let Some(device) = device {
             body["device_id"] = device.into();
@@ -657,10 +843,10 @@ mod tests {
     }
 
     /// Store directory under the system temp dir, removed on drop.
-    struct TempStore(std::path::PathBuf);
+    pub(crate) struct TempStore(pub(crate) std::path::PathBuf);
 
     impl TempStore {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self(std::env::temp_dir().join(format!("mgb-matrix-{}", uuid::Uuid::new_v4())))
         }
     }
@@ -671,7 +857,7 @@ mod tests {
         }
     }
 
-    fn test_config(homeserver: &str, store: &TempStore) -> Config {
+    pub(crate) fn test_config(homeserver: &str, store: &TempStore) -> Config {
         Config {
             gotify_url: "wss://gotify.example.com".into(),
             gotify_token: "gotify".into(),
@@ -682,6 +868,7 @@ mod tests {
             matrix_room: Some(ROOM_ID.into()),
             encrypted: false,
             device_id: None,
+            recovery_key: None,
             store_path: store.0.join("store"),
             streams: Vec::new(),
             debug: false,
@@ -689,7 +876,7 @@ mod tests {
         }
     }
 
-    const WHOAMI_PATH: &str = "/_matrix/client/v3/account/whoami";
+    pub(crate) const WHOAMI_PATH: &str = "/_matrix/client/v3/account/whoami";
 
     /// A homeserver for `@bot:example.com` on device `TOKENDEV` with one encrypted room.
     async fn homeserver_with_encrypted_room(send_status: u16) -> MockHomeserver {

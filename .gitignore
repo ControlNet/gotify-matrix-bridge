@@ -36,3 +36,7 @@ messageTamplate.md
 health.json
 *.health.json
 *health.json.*.tmp
+
+# Local --verify socket
+verify.sock
+*.verify.sock

@@ -17,6 +17,11 @@ matrix:
   # true:  enable end-to-end encryption (keeps a background sync running and
   #        encrypts messages in encrypted rooms).
   encrypted: false
+  # Optional, only used with encrypted: true. The bot account's recovery key
+  # (Element: Settings > Encryption). At startup the bridge uses it to recover the
+  # account's cross-signing keys and sign its own device, so the device shows as
+  # verified. Keep it as secret as the token.
+  # recoveryKey: Es...
   storePath: .gotify-matrix-bridge-store  # path to store the matrix sdk sqlite database
 
 # Read the template on each message and apply simple placeholder replacements.

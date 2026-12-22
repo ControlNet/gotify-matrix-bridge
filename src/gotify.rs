@@ -390,6 +390,7 @@ mod tests {
             matrix_room: Some("!room:example.com".into()),
             encrypted: false,
             device_id: None,
+            recovery_key: None,
             store_path: "store".into(),
             streams: Vec::new(),
             debug: false,

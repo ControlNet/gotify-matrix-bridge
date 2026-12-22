@@ -37,6 +37,9 @@ pub struct MatrixSection {
     /// Optional: when omitted, the device ID comes from the token via `whoami`.
     #[serde(rename = "deviceID", default)]
     pub device_id: Option<String>,
+    /// Optional: recovers the cross-signing keys and signs this device at startup.
+    #[serde(rename = "recoveryKey", default)]
+    pub recovery_key: Option<String>,
     #[serde(rename = "storePath", default = "default_store_path")]
     pub store_path: PathBuf,
 }
@@ -75,6 +78,8 @@ pub struct Config {
     pub encrypted: bool,
     /// `matrix.deviceID` as configured; `None` to use the token's device.
     pub device_id: Option<String>,
+    /// `matrix.recoveryKey` as configured; only used when `encrypted` is true.
+    pub recovery_key: Option<String>,
     pub store_path: PathBuf,
     pub streams: Vec<StreamSection>,
     pub debug: bool,
@@ -118,7 +123,7 @@ fn validate_room_ref(field: &str, room: &str) -> Result<(), ConfigError> {
 fn validate_not_blank(field: &str, value: Option<&str>) -> Result<(), ConfigError> {
     match value {
         Some(v) if v.trim().is_empty() => Err(ConfigError::Invalid(format!(
-            "{field} must not be empty; remove it to detect it from matrix.token"
+            "{field} must not be empty; set a value or remove it"
         ))),
         _ => Ok(()),
     }
@@ -159,6 +164,7 @@ impl Config {
         validate_not_blank("matrix.username", raw.matrix.username.as_deref())?;
         validate_not_blank("matrix.matrixDomain", raw.matrix.matrix_domain.as_deref())?;
         validate_not_blank("matrix.deviceID", raw.matrix.device_id.as_deref())?;
+        validate_not_blank("matrix.recoveryKey", raw.matrix.recovery_key.as_deref())?;
         if raw.matrix.token.is_empty() {
             return Err(ConfigError::Invalid("matrix.token is required".into()));
         }
@@ -210,6 +216,7 @@ impl Config {
             matrix_room: raw.matrix.room_id,
             encrypted: raw.matrix.encrypted,
             device_id: raw.matrix.device_id,
+            recovery_key: raw.matrix.recovery_key,
             store_path: resolved_store_path,
             streams: resolved_streams,
             debug: raw.debug,
@@ -387,6 +394,27 @@ mod tests {
             let msg = invalid_message(cfg.load());
             assert!(msg.contains(&format!("matrix.{field}")), "{field}={value}: {msg}");
         }
+    }
+
+    #[test]
+    fn recovery_key_is_optional_and_never_blank() {
+        assert_eq!(TempConfig::new(MINIMAL).load().unwrap().recovery_key, None);
+
+        let cfg = TempConfig::new(&format!("{MINIMAL}  recoveryKey: EsTj 3yST y93F\n"));
+        assert_eq!(cfg.load().unwrap().recovery_key.as_deref(), Some("EsTj 3yST y93F"));
+
+        for blank in ["\"\"", "\"  \"", "\"\\t\""] {
+            let cfg = TempConfig::new(&format!("{MINIMAL}  recoveryKey: {blank}\n"));
+            assert!(invalid_message(cfg.load()).contains("matrix.recoveryKey"), "{blank}");
+        }
+    }
+
+    #[test]
+    fn example_config_recovery_key_line_is_valid_once_uncommented() {
+        let example = include_str!("../example.config.yaml");
+        assert_eq!(TempConfig::new(example).load().unwrap().recovery_key, None);
+        let enabled = example.replace("  # recoveryKey:", "  recoveryKey:");
+        assert_eq!(TempConfig::new(&enabled).load().unwrap().recovery_key.as_deref(), Some("Es..."));
     }
 
     #[test]
