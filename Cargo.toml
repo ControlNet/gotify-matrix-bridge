@@ -19,9 +19,16 @@ matrix-sdk = { version = "0.20", default-features = false, features = ["e2e-encr
 # From 0.23.49 the aws-lc-rs provider offers X25519MLKEM768 first by default.
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
 thiserror = "1"
+# matrix-sdk logs through tracing; "log" forwards its records to env_logger.
+tracing = { version = "0.1", features = ["log"] }
 structopt = "0.3.26"
 
 [dev-dependencies]
 # Self-signed certificate for the local TLS test server.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+# Paused clock for timeout tests.
+tokio = { version = "1", features = ["test-util"] }
 uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+strip = true

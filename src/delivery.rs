@@ -12,7 +12,7 @@ use tokio::time::{timeout, Duration};
 
 use crate::gotify::GotifyMessage;
 use crate::health::HealthReporter;
-use crate::matrix::is_auth_error;
+use crate::matrix::{is_auth_error, is_transient_send_error};
 use crate::router::Router;
 use crate::template::TemplateEngine;
 
@@ -127,11 +127,11 @@ async fn room_worker(
             Ok(Ok(())) => health.mark_matrix_send_ok(),
             Ok(Err(err)) => {
                 warn!("Failed to send to {}: {:#}", room, err);
-                health.mark_matrix_send_failure(is_auth_error(&err));
+                health.mark_matrix_send_failure(is_auth_error(&err), is_transient_send_error(&err));
             }
             Err(_) => {
                 warn!("Sending to {} timed out after {}s", room, SEND_TIMEOUT.as_secs());
-                health.mark_matrix_send_failure(false);
+                health.mark_matrix_send_failure(false, true);
             }
         }
     }
@@ -150,6 +150,7 @@ async fn supervise(room: String, worker: JoinHandle<()>, health: HealthReporter)
 mod tests {
     use super::*;
     use crate::config::StreamSection;
+    use crate::matrix::tests::http_error;
     use futures::FutureExt;
     use std::sync::Mutex;
 
@@ -282,6 +283,34 @@ mod tests {
         fail.store(false, std::sync::atomic::Ordering::SeqCst);
         dispatcher.dispatch(msg(3));
         fx.wait_for("reset", |fx| fx.health.matrix_consecutive_send_failures() == 0).await;
+    }
+
+    #[tokio::test]
+    async fn sync_clears_only_transient_api_failures() {
+        for (status, after_sync) in [(522, 0), (403, 1)] {
+            let fx = Fixture::new();
+            let dispatcher = fx.dispatcher(&["!a:x"], move |_| {
+                async move { Err(matrix_sdk::Error::from(http_error(status)).into()) }.boxed()
+            });
+            dispatcher.dispatch(msg(1));
+            dispatcher.shutdown(Duration::from_secs(5)).await;
+            assert_eq!(fx.health.matrix_consecutive_send_failures(), 1, "{status}");
+
+            fx.health.mark_matrix_sync_ok();
+            assert_eq!(fx.health.matrix_consecutive_send_failures(), after_sync, "{status}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn send_timeout_is_a_transient_failure() {
+        let fx = Fixture::new();
+        let dispatcher = fx.dispatcher(&["!a:x"], |_| futures::future::pending().boxed());
+        dispatcher.dispatch(msg(1));
+        dispatcher.shutdown(SEND_TIMEOUT * 2).await;
+        assert_eq!(fx.health.matrix_consecutive_send_failures(), 1);
+
+        fx.health.mark_matrix_sync_ok();
+        assert_eq!(fx.health.matrix_consecutive_send_failures(), 0);
     }
 
     #[tokio::test]

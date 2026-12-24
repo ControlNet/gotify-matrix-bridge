@@ -25,6 +25,8 @@ struct HealthState {
     matrix_last_sync_at: AtomicU64,
     matrix_auth_failed: AtomicBool,
     matrix_consecutive_send_failures: AtomicU64,
+    /// The current failure streak has an error that a working sync does not disprove.
+    matrix_send_failure_permanent: AtomicBool,
     delivery_worker_healthy: AtomicBool,
 }
 
@@ -54,6 +56,7 @@ impl HealthReporter {
                 matrix_last_sync_at: AtomicU64::new(0),
                 matrix_auth_failed: AtomicBool::new(false),
                 matrix_consecutive_send_failures: AtomicU64::new(0),
+                matrix_send_failure_permanent: AtomicBool::new(false),
                 delivery_worker_healthy: AtomicBool::new(true),
             }),
             health_path: health_path_for_config(config_path),
@@ -123,9 +126,14 @@ impl HealthReporter {
         self.state.matrix_sync_expected.store(expected, Ordering::Relaxed);
     }
 
+    /// The homeserver answers again, so a streak of only transient send failures is
+    /// over too, without waiting for the next message to prove it.
     pub fn mark_matrix_sync_ok(&self) {
         self.state.matrix_last_sync_at.store(now_secs(), Ordering::Relaxed);
         self.state.matrix_auth_failed.store(false, Ordering::Relaxed);
+        if !self.state.matrix_send_failure_permanent.load(Ordering::Relaxed) {
+            self.state.matrix_consecutive_send_failures.store(0, Ordering::Relaxed);
+        }
     }
 
     /// The homeserver rejected the access token; only a config change fixes this.
@@ -136,9 +144,14 @@ impl HealthReporter {
 
     pub fn mark_matrix_send_ok(&self) {
         self.state.matrix_consecutive_send_failures.store(0, Ordering::Relaxed);
+        self.state.matrix_send_failure_permanent.store(false, Ordering::Relaxed);
     }
 
-    pub fn mark_matrix_send_failure(&self, is_auth_error: bool) {
+    pub fn mark_matrix_send_failure(&self, is_auth_error: bool, is_transient: bool) {
+        // Set before counting, so a concurrent sync cannot clear this failure.
+        if !is_transient {
+            self.state.matrix_send_failure_permanent.store(true, Ordering::Relaxed);
+        }
         self.state
             .matrix_consecutive_send_failures
             .fetch_add(1, Ordering::Relaxed);
@@ -549,7 +562,7 @@ mod tests {
         healthcheck(&config).unwrap();
 
         for _ in 0..5 {
-            reporter.mark_matrix_send_failure(false);
+            reporter.mark_matrix_send_failure(false, false);
         }
         reporter.write_once().await.unwrap();
         assert!(err_text(healthcheck(&config)).contains("consecutive matrix send failures"));
@@ -557,7 +570,7 @@ mod tests {
         reporter.write_once().await.unwrap();
         healthcheck(&config).unwrap();
 
-        reporter.mark_matrix_send_failure(true);
+        reporter.mark_matrix_send_failure(true, false);
         reporter.write_once().await.unwrap();
         assert!(err_text(healthcheck(&config)).contains("matrix access token rejected"));
         reporter.mark_matrix_sync_ok();
@@ -565,6 +578,53 @@ mod tests {
         reporter.set_delivery_worker_healthy(false);
         reporter.write_once().await.unwrap();
         assert!(err_text(healthcheck(&config)).contains("delivery worker stopped"));
+    }
+
+    /// A reporter that is healthy apart from the send failures a test adds.
+    async fn healthy_reporter(dir: &TempDir) -> HealthReporter {
+        let reporter = HealthReporter::new(&dir.config_path());
+        reporter.set_joined_rooms(vec!["!room:example.org".into()]).await;
+        reporter.set_gotify_connected(true);
+        reporter
+    }
+
+    async fn check_reporter(dir: &TempDir, reporter: &HealthReporter) -> anyhow::Result<()> {
+        reporter.write_once().await.unwrap();
+        healthcheck(&dir.config_path())
+    }
+
+    #[tokio::test]
+    async fn sync_clears_transient_send_failures() {
+        let dir = TempDir::new();
+        let reporter = healthy_reporter(&dir).await;
+        for _ in 0..5 {
+            reporter.mark_matrix_send_failure(false, true);
+        }
+        assert!(err_text(check_reporter(&dir, &reporter).await).contains("5 consecutive matrix send failures"));
+
+        reporter.mark_matrix_sync_ok();
+        check_reporter(&dir, &reporter).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sync_keeps_a_streak_with_a_permanent_send_failure() {
+        let dir = TempDir::new();
+        let reporter = healthy_reporter(&dir).await;
+        // One permanent failure marks the whole streak, whatever follows it.
+        reporter.mark_matrix_send_failure(false, false);
+        for _ in 0..4 {
+            reporter.mark_matrix_send_failure(false, true);
+        }
+        reporter.mark_matrix_sync_ok();
+        assert!(err_text(check_reporter(&dir, &reporter).await).contains("5 consecutive matrix send failures"));
+
+        reporter.mark_matrix_send_ok();
+        check_reporter(&dir, &reporter).await.unwrap();
+
+        // The successful send also ended the permanent state.
+        reporter.mark_matrix_send_failure(false, true);
+        reporter.mark_matrix_sync_ok();
+        assert_eq!(reporter.matrix_consecutive_send_failures(), 0);
     }
 
     #[tokio::test]

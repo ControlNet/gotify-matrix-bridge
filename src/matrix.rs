@@ -7,6 +7,7 @@ use matrix_sdk::{
         identities::ManualVerifyError,
         recovery::RecoveryError,
         secret_storage::{ImportError, SecretStorageError},
+        CryptoStoreError, OlmError,
     },
     room::Room,
     reqwest::StatusCode,
@@ -55,23 +56,26 @@ impl MatrixBridge {
         create_store_dir(&cfg.store_path)
             .with_context(|| format!("creating store path {}", cfg.store_path.display()))?;
 
-        let client = Client::builder()
-            .homeserver_url(&cfg.matrix_homeserver)
-            .sqlite_store(&cfg.store_path, None)
-            .request_config(RequestConfig::new().max_retry_time(std::time::Duration::from_secs(10)))
-            .build()
-            .await
-            .context("build matrix client")?;
-
         let session = MatrixSession {
             meta: SessionMeta { user_id, device_id },
             tokens: SessionTokens { access_token: cfg.matrix_token.clone(), refresh_token: None },
         };
-        client
-            .matrix_auth()
-            .restore_session(session, RoomLoadSettings::default())
-            .await
-            .context("restore session")?;
+        let mut client = build_client(cfg).await?;
+        let mut restored = restore_session(&client, &session).await;
+        if let Some((old_user, old_device)) = restored.as_ref().err().and_then(mismatched_store_owner) {
+            warn!(
+                "The Matrix store {} belongs to {} device {}, but the access token is for {} device {}; resetting the local Matrix store",
+                cfg.store_path.display(), old_user, old_device, session.meta.user_id, session.meta.device_id
+            );
+            // Dropping the client only closes SQLite in the background; pause() waits.
+            client.pause().await.context("closing the old Matrix store")?;
+            drop(client);
+            remove_store_files(&cfg.store_path)
+                .with_context(|| format!("resetting Matrix store {}", cfg.store_path.display()))?;
+            client = build_client(cfg).await?;
+            restored = restore_session(&client, &session).await;
+        }
+        restored.context("restore session")?;
 
         Ok(Self {
             client,
@@ -316,6 +320,53 @@ impl MatrixBridge {
     }
 }
 
+async fn build_client(cfg: &Config) -> anyhow::Result<Client> {
+    Client::builder()
+        .homeserver_url(&cfg.matrix_homeserver)
+        .sqlite_store(&cfg.store_path, None)
+        .request_config(RequestConfig::new().max_retry_time(Duration::from_secs(10)))
+        .build()
+        .await
+        .context("build matrix client")
+}
+
+async fn restore_session(client: &Client, session: &MatrixSession) -> matrix_sdk::Result<()> {
+    client.matrix_auth().restore_session(session.clone(), RoomLoadSettings::default()).await
+}
+
+/// The user and device the store was created for, if `err` says they differ from
+/// the session's.
+fn mismatched_store_owner(err: &matrix_sdk::Error) -> Option<(OwnedUserId, OwnedDeviceId)> {
+    let store_err = match err {
+        matrix_sdk::Error::CryptoStoreError(e) => &**e,
+        // What restore_session returns in matrix-sdk 0.20.
+        matrix_sdk::Error::OlmError(e) => match &**e {
+            OlmError::Store(e) => e,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    match store_err {
+        // The SDK docs say `got` was loaded from the store, but its code puts the
+        // stored account in `expected` and the session's in `got`.
+        CryptoStoreError::MismatchedAccount { expected, .. } => Some(expected.clone()),
+        _ => None,
+    }
+}
+
+/// Deletes the SDK's state, crypto and event cache databases, and nothing else.
+fn remove_store_files(store: &Path) -> std::io::Result<()> {
+    for db in ["matrix-sdk-state.sqlite3", "matrix-sdk-crypto.sqlite3", "matrix-sdk-event-cache.sqlite3"] {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            match std::fs::remove_file(store.join(format!("{db}{suffix}"))) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether this device is signed by the account's (locally trusted) cross-signing keys.
 pub(crate) async fn own_device_verified(client: &Client) -> anyhow::Result<bool> {
     let device = client.encryption().get_own_device().await.context("reading own device")?;
@@ -548,6 +599,17 @@ pub fn is_auth_error(err: &anyhow::Error) -> bool {
     })
 }
 
+/// Whether `err` (from a Matrix send) is an outage or rate limit that heals by itself.
+pub fn is_transient_send_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        if let Some(matrix_sdk::Error::Http(e)) = cause.downcast_ref::<matrix_sdk::Error>() {
+            is_transient_http_error(e)
+        } else {
+            cause.downcast_ref::<HttpError>().is_some_and(is_transient_http_error)
+        }
+    })
+}
+
 fn is_auth_api_error(err: Option<&ClientApiError>) -> bool {
     err.is_some_and(|e| {
         e.status_code.as_u16() == 401 || matches!(e.error_kind(), Some(ErrorKind::UnknownToken(_)))
@@ -624,7 +686,7 @@ pub(crate) mod tests {
         assert!(!is_auth_error(&anyhow::anyhow!("timed out")));
     }
 
-    fn http_error(status: u16) -> HttpError {
+    pub(crate) fn http_error(status: u16) -> HttpError {
         use matrix_sdk::ruma::api::{client::uiaa::UiaaResponse, error::FromHttpResponseError};
         let error = UiaaResponse::MatrixError(api_error(status, ErrorKind::Unknown));
         HttpError::Api(Box::new(FromHttpResponseError::Server(error)))
@@ -648,6 +710,27 @@ pub(crate) mod tests {
         }
         let no_storage = SecretStorageError::MissingKeyInfo { key_id: None };
         assert!(!is_transient_recovery_error(&RecoveryError::SecretStorage(no_storage)));
+    }
+
+    #[test]
+    fn only_outages_and_rate_limits_are_transient_send_errors() {
+        for (status, transient) in
+            [(500, true), (502, true), (522, true), (429, true), (401, false), (403, false), (404, false)]
+        {
+            let direct = anyhow::Error::from(http_error(status));
+            assert_eq!(is_transient_send_error(&direct), transient, "{status}");
+            let wrapped = anyhow::Error::from(matrix_sdk::Error::from(http_error(status))).context("send");
+            assert_eq!(is_transient_send_error(&wrapped), transient, "{status}");
+        }
+        assert!(!is_transient_send_error(&anyhow::anyhow!("Not joined to room !a:x")));
+    }
+
+    #[tokio::test]
+    async fn refused_connection_is_a_transient_send_error() {
+        // Bind and release a port so that nothing listens on it.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let err = matrix_sdk::reqwest::get(format!("http://127.0.0.1:{port}")).await.unwrap_err();
+        assert!(is_transient_send_error(&HttpError::Reqwest(err).into()));
     }
 
     #[test]
@@ -999,6 +1082,110 @@ pub(crate) mod tests {
 
         let bridge = MatrixBridge::new(&cfg).await.unwrap();
         assert_eq!(bridge.client.device_id().unwrap(), FALLBACK_DEVICE_ID);
+    }
+
+    /// Any `user|device` pair given as the access token is accepted as that identity.
+    async fn homeserver_with_identity_tokens() -> MockHomeserver {
+        MockHomeserver::start(|req| match req.path.as_str() {
+            WHOAMI_PATH => {
+                let token = req.authorization.as_deref().unwrap().strip_prefix("Bearer ").unwrap();
+                let (user, device) = token.split_once('|').unwrap();
+                whoami_ok(user, Some(device))
+            }
+            _ => not_found(),
+        })
+        .await
+    }
+
+    async fn ed25519_key(bridge: &MatrixBridge) -> String {
+        bridge.client.encryption().ed25519_key().await.unwrap()
+    }
+
+    /// Opens a store as `@bot:example.com` / `OLDDEV`, then starts the bridge as `user` / `device`.
+    async fn assert_store_is_reset_for(user: &str, device: &str) {
+        let server = homeserver_with_identity_tokens().await;
+        let store = TempStore::new();
+        let mut cfg = test_config(&server.url, &store);
+        cfg.matrix_token = "@bot:example.com|OLDDEV".into();
+        let old = MatrixBridge::new(&cfg).await.unwrap();
+        let old_key = ed25519_key(&old).await;
+        old.client.pause().await.unwrap();
+        drop(old);
+        std::fs::write(cfg.store_path.join("keep.txt"), "mine").unwrap();
+        std::fs::create_dir(cfg.store_path.join("keep")).unwrap();
+        std::fs::write(cfg.store_path.join("keep/matrix-sdk-state.sqlite3"), "nested").unwrap();
+
+        // The SDK names the stored account, which is what the warning reports as old.
+        let session = MatrixSession {
+            meta: SessionMeta { user_id: user.parse().unwrap(), device_id: device.into() },
+            tokens: SessionTokens { access_token: "t".into(), refresh_token: None },
+        };
+        let client = build_client(&cfg).await.unwrap();
+        let err = restore_session(&client, &session).await.unwrap_err();
+        let (old_user, old_device) = mismatched_store_owner(&err).expect("mismatch");
+        assert_eq!((old_user.as_str(), old_device.as_str()), ("@bot:example.com", "OLDDEV"));
+        client.pause().await.unwrap();
+        drop(client);
+
+        cfg.matrix_token = format!("{user}|{device}");
+        let new = MatrixBridge::new(&cfg).await.unwrap();
+        assert_eq!(new.client.user_id().unwrap(), user);
+        assert_eq!(new.client.device_id().unwrap(), device);
+        let new_key = ed25519_key(&new).await;
+        assert_ne!(new_key, old_key, "the new device needs its own keys");
+        assert_eq!(std::fs::read_to_string(cfg.store_path.join("keep.txt")).unwrap(), "mine");
+        assert_eq!(
+            std::fs::read_to_string(cfg.store_path.join("keep/matrix-sdk-state.sqlite3")).unwrap(),
+            "nested"
+        );
+
+        // The rebuilt store is on disk and is kept while the identity stays the same.
+        new.client.pause().await.unwrap();
+        drop(new);
+        let again = MatrixBridge::new(&cfg).await.unwrap();
+        assert_eq!(ed25519_key(&again).await, new_key);
+    }
+
+    #[tokio::test]
+    async fn store_is_reset_when_the_device_changes() {
+        assert_store_is_reset_for("@bot:example.com", "NEWDEV").await;
+    }
+
+    #[tokio::test]
+    async fn store_is_reset_when_the_user_changes() {
+        assert_store_is_reset_for("@other:example.com", "OLDDEV").await;
+    }
+
+    #[test]
+    fn only_sdk_database_files_are_removed() {
+        let store = TempStore::new();
+        std::fs::create_dir_all(&store.0).unwrap();
+        let kept = [
+            "keep.txt",
+            "matrix-sdk-media.sqlite3",
+            "matrix-sdk-state.sqlite3.bak",
+            "my-matrix-sdk-state.sqlite3",
+        ];
+        let mut removed = Vec::new();
+        for db in ["state", "crypto", "event-cache"] {
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                removed.push(format!("matrix-sdk-{db}.sqlite3{suffix}"));
+            }
+        }
+        for name in kept.iter().copied().chain(removed.iter().map(String::as_str)) {
+            std::fs::write(store.0.join(name), "x").unwrap();
+        }
+
+        remove_store_files(&store.0).unwrap();
+
+        let mut left: Vec<_> = std::fs::read_dir(&store.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, kept);
+        // Files that are already gone are not an error.
+        remove_store_files(&store.0).unwrap();
     }
 
     async fn new_bridge_error(cfg: &Config) -> String {

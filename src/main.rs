@@ -68,30 +68,39 @@ impl Cli {
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    // Make aws-lc-rs the process-wide rustls provider so the Gotify WebSocket
-    // client (which builds its ClientConfig from the default) offers the
-    // post-quantum X25519MLKEM768 group first. Err only means one is already set.
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
+fn main() -> anyhow::Result<()> {
     let cli = Cli::from_args();
     let verify_target = cli.verify_target()?;
-    if cli.verify {
-        install_logger(log_level(cli.log_level.as_deref()).unwrap_or(LevelFilter::Warn));
-        let result = verify::run_verify_cli(&cli.config, verify_target).await;
-        if let Err(err) = &result {
-            eprintln!("Verification failed: {err:#}");
-        }
-        // Not a plain return: a pending stdin read would keep the runtime alive.
-        std::process::exit(i32::from(result.is_err()));
-    }
+    // Docker runs this every 30s: it only reads a file, so skip the async runtime and TLS setup.
     if cli.healthcheck {
         if let Err(err) = health::healthcheck(&cli.config) {
             eprintln!("Healthcheck failed: {err:#}");
             std::process::exit(1);
         }
         return Ok(());
+    }
+
+    // Make aws-lc-rs the process-wide rustls provider so the Gotify WebSocket
+    // client (which builds its ClientConfig from the default) offers the
+    // post-quantum X25519MLKEM768 group first. Err only means one is already set.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting the async runtime")?
+        .block_on(run(cli, verify_target))
+}
+
+async fn run(cli: Cli, verify_target: Option<OwnedUserId>) -> anyhow::Result<()> {
+    if cli.verify {
+        install_logger(LevelFilter::Warn, log_level(cli.log_level.as_deref()));
+        let result = verify::run_verify_cli(&cli.config, verify_target).await;
+        if let Err(err) = &result {
+            eprintln!("Verification failed: {err:#}");
+        }
+        // Not a plain return: a pending stdin read would keep the runtime alive.
+        std::process::exit(i32::from(result.is_err()));
     }
     let created = ensure_default_files(&cli.config)?;
     if created {
@@ -205,23 +214,44 @@ fn shutdown_signal() -> anyhow::Result<impl Future<Output = ()>> {
 
 fn init_logging(cfg: &Config, override_level: Option<&str>) {
     let default = if cfg.debug { LevelFilter::Debug } else { LevelFilter::Info };
-    install_logger(log_level(override_level).unwrap_or(default));
+    install_logger(default, log_level(override_level));
 }
 
 fn log_level(level: Option<&str>) -> Option<LevelFilter> {
     level.and_then(|lvl| lvl.parse().ok())
 }
 
-fn install_logger(level: LevelFilter) {
-    let logger = logging_builder(level).build();
+/// Level precedence: `default`, then RUST_LOG, then `override_level` (--log-level).
+fn install_logger(default: LevelFilter, override_level: Option<LevelFilter>) {
+    let mut builder = logging_builder(default);
+    if let Some(level) = override_level {
+        builder.filter_level(level);
+    }
+    let logger = builder.build();
     let max_level = logger.filter();
     log::set_boxed_logger(Box::new(CappedLogger(logger))).expect("logger initialized twice");
     log::set_max_level(max_level);
 }
 
+/// Modules shown only from Warn up unless RUST_LOG asks for more. `tracing::span`
+/// is where the tracing-to-log bridge reports the SDK's spans without fields.
+const QUIET_MODULES: [&str; 7] = [
+    "matrix_sdk",
+    "matrix_sdk_base",
+    "matrix_sdk_crypto",
+    "matrix_sdk_sqlite",
+    "matrix_sdk_common",
+    "vodozemac",
+    "tracing::span",
+];
+
 fn logging_builder(level: LevelFilter) -> env_logger::Builder {
-    let mut builder = env_logger::Builder::from_default_env();
+    let mut builder = env_logger::Builder::new();
     builder.filter_level(level);
+    for module in QUIET_MODULES {
+        builder.filter_module(module, LevelFilter::Warn);
+    }
+    builder.parse_default_env();
     builder
 }
 
@@ -473,6 +503,33 @@ mod tests {
             assert!(!enabled(&logger, "tungstenite::handshake::client", level));
             assert!(!enabled(&logger, "tokio_tungstenite", level));
         }
+        assert!(enabled(&logger, "tungstenite::handshake::client", Level::Info));
+    }
+
+    #[test]
+    fn sdk_logs_only_warnings_by_default() {
+        for level in [LevelFilter::Info, LevelFilter::Debug] {
+            let logger = CappedLogger(logging_builder(level).build());
+            for target in QUIET_MODULES.into_iter().chain(["matrix_sdk_crypto::machine"]) {
+                assert!(enabled(&logger, target, Level::Error), "{target}");
+                assert!(enabled(&logger, target, Level::Warn), "{target}");
+                assert!(!enabled(&logger, target, Level::Info), "{target}");
+            }
+            assert!(enabled(&logger, "gotify_matrix_bridge::matrix", Level::Info));
+            assert_eq!(enabled(&logger, "gotify_matrix_bridge", Level::Debug), level == LevelFilter::Debug);
+        }
+    }
+
+    #[test]
+    fn rust_log_can_opt_in_to_sdk_logs() {
+        let mut builder = logging_builder(LevelFilter::Info);
+        // What parse_default_env does with RUST_LOG, without changing the process environment.
+        builder.parse_filters("matrix_sdk=debug,tungstenite=trace");
+        let logger = CappedLogger(builder.build());
+        assert!(enabled(&logger, "matrix_sdk::client", Level::Debug));
+        assert!(!enabled(&logger, "matrix_sdk::client", Level::Trace));
+        assert!(!enabled(&logger, "gotify_matrix_bridge", Level::Debug));
+        assert!(!enabled(&logger, "tungstenite::handshake::client", Level::Debug));
         assert!(enabled(&logger, "tungstenite::handshake::client", Level::Info));
     }
 
